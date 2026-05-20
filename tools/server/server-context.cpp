@@ -3818,6 +3818,7 @@ void server_routes::init_routes() {
                         {"vocab_type",  meta->model_vocab_type},
                         {"n_vocab",     meta->model_vocab_n_tokens},
                         {"n_ctx_train", meta->model_n_ctx_train},
+                        {"n_ctx",       meta->slot_n_ctx},
                         {"n_embd",      meta->model_n_embd_inp},
                         {"n_params",    meta->model_n_params},
                         {"size",        meta->model_size},
