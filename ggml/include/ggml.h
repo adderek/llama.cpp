@@ -403,6 +403,7 @@ extern "C" {
         GGML_TYPE_Q5_K    = 13,
         GGML_TYPE_Q6_K    = 14,
         GGML_TYPE_Q8_K    = 15,
+        GGML_TYPE_TURBO_BGS = 16,
         GGML_TYPE_IQ2_XXS = 16,
         GGML_TYPE_IQ2_XS  = 17,
         GGML_TYPE_IQ3_XXS = 18,
