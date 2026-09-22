@@ -1179,6 +1179,13 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
     auto is_qwen3_coder  = !supports_reasoning;
 
+    // MiMo-V2.6 (and its Qwen3.5 distill) use the same XML tags but render them
+    // with no newlines: <tool_call><function=f><parameter=p>v</parameter></function></tool_call>.
+    // Forcing Qwen's "\n</parameter>\n" terminator on them never matches, so a string
+    // argument swallows the rest of the generation until max_tokens.
+    const bool        compact = tmpl.source().find("<tool_call><function=") != std::string::npos;
+    const std::string NL      = compact ? "" : "\n";
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
@@ -1246,9 +1253,10 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         // Tool call parser
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+            const std::string arg_end = NL + "</parameter>" + NL;
+            auto arg_close  = p.tool_arg_close(p.literal(arg_end));
             auto arg_string = p.rule("xml-arg-string",
-                p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+                p.ac(p.tool_arg_string_value(p.until(arg_end)) + arg_close, arg_end));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](const json & tool) {
@@ -1265,7 +1273,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
                 foreach_parameter(function, [&](const std::string & param_name, const json & param_schema, bool is_required) {
                     auto rule_name = "tool-" + name + "-arg-" + param_name;
 
-                    auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param_name)) + ">\n");
+                    auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param_name)) + ">" + NL);
 
                     auto arg_value = schema_info.resolves_to_string(param_schema) ?
                         arg_string :
@@ -1283,9 +1291,9 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
                     args = args + p.zero_or_more(p.choice(optional_args));
                 }
 
-                auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +
+                auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">" + NL) +
                                    p.tool_args(args) +
-                                   p.tool_close(p.literal("</function>\n")));
+                                   p.tool_close(p.literal("</function>" + NL)));
 
                 tool_choice |= p.rule("tool-" + name, func);
             });
@@ -1293,11 +1301,11 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
 
             auto tool_call_body = tool_choice + "</tool_call>" + p.space();
-            auto tool_call      = p.rule("tool-call", "<tool_call>\n" + tool_call_body);
+            auto tool_call      = p.rule("tool-call", "<tool_call>" + NL + tool_call_body);
 
             // Qwen3-Coder models may occasionally omit the <tool_call> token.
             auto tool_call_first = is_qwen3_coder ?
-                p.rule("tool-call-first", p.optional(p.literal("<tool_call>\n")) + tool_call_body) :
+                p.rule("tool-call-first", p.optional(p.literal("<tool_call>" + NL)) + tool_call_body) :
                 tool_call;
 
             auto calls      = inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first;
