@@ -197,6 +197,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build_and_test(test-llama-archs.cpp)
 
+    # fork: LLAMA_PIPELINE_PARALLEL_DISABLE (needs two GPUs, passes with a skip otherwise)
+    llama_build(test-pipeline-parallel.cpp)
+    llama_test(test-pipeline-parallel ARGS "${CMAKE_CURRENT_BINARY_DIR}")
+
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")
 

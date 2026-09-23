@@ -452,6 +452,16 @@ llama_context::llama_context(
             }
         }
 
+        // fork: pipeline parallelism keeps GGML_SCHED_MAX_COPIES copies of the compute buffers, several GiB per
+        // device at large ubatches, for a prefill gain of a few percent. LLAMA_PIPELINE_PARALLEL_DISABLE=1 turns it off.
+        if (pipeline_parallel) {
+            const char * LLAMA_PIPELINE_PARALLEL_DISABLE = getenv("LLAMA_PIPELINE_PARALLEL_DISABLE");
+            if (LLAMA_PIPELINE_PARALLEL_DISABLE && atoi(LLAMA_PIPELINE_PARALLEL_DISABLE) != 0) {
+                LLAMA_LOG_INFO("%s: pipeline parallelism disabled by LLAMA_PIPELINE_PARALLEL_DISABLE\n", __func__);
+                pipeline_parallel = false;
+            }
+        }
+
         cparams.pipeline_parallel = pipeline_parallel;
 
         if (cparams.pipeline_parallel) {
