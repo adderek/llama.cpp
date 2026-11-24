@@ -25,8 +25,9 @@ import {
 } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
-// direct imports between stores, not via the barrel, to avoid circular deps
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
+// direct imports between stores, not via the barrel, to avoid circular deps
+import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
@@ -1258,7 +1259,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		};
 		const toolPolicy = this.toolPolicy();
 
-		{
+		// a plain chat sends the classic request below
+		if (agenticMode.enabled) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1480,7 +1482,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const allMessages = await conversationsStore.getConversationMessages(convId);
 		const branchPath = [...filterByLeafNodeId(allMessages, leafId, false)];
 		const request = await agenticStore.requestFor(
-			await ChatService.normalizeMessagesForApi(sliceAtLastCompaction(branchPath)),
+			await ChatService.normalizeMessagesForApi(sliceAtLastCompaction(branchPath), model),
 			this.toolPolicy()
 		);
 
@@ -1646,7 +1648,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			// message shaping, cut before the preserved steps: the server
 			// reuses the prefix it cached and only the instruction is new.
 			const request = await agenticStore.requestFor(
-				await ChatService.normalizeMessagesForApi(source.slice(0, cut)),
+				await ChatService.normalizeMessagesForApi(source.slice(0, cut), effectiveModel),
 				this.toolPolicy()
 			);
 			const configValue = settingsStore.config;
