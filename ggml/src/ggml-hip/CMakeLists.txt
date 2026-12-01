@@ -63,19 +63,15 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-# Exclude the D=640 tile kernels (fork: padded turbo K for GLM-4.7 Flash): their 32-column
-# variants need 67584 bytes of LDS, over the 65536 limit. D=576 (DeepSeek MLA) fits.
-list(FILTER SRCS EXCLUDE REGEX "dkq640")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+# Exclude the D=640 tile kernels (fork: padded turbo K for GLM-4.7 Flash): their 32-column
+# variants need 67584 bytes of LDS, over the 65536 limit. D=576 (DeepSeek MLA) fits.
+list(FILTER SRCS EXCLUDE REGEX "fattn-tile-instance-.*-dkq640")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 # TurboQuant KV vector instances are always compiled, outside GGML_CUDA_FA_QUANTS
 list(APPEND GGML_SOURCES_ROCM

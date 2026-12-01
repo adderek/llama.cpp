@@ -19,9 +19,11 @@ static void launch_fattn_tile_turbo4(ggml_backend_cuda_context & ctx, ggml_tenso
     const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (D, D, cols_per_block, cc) / warp_size;
     const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(D, D, cols_per_block, cc);
 
-    fattn_kernel_t fattn_kernel = flash_attn_tile<D, D, ncols1, ncols2, /*use_logit_softcap=*/false, /*turbo4=*/true>;
+    fattn_kernel_t fattn_kernel = flash_attn_tile<D, D, ncols1, ncols2, /*use_logit_softcap=*/false, /*bias_indexed=*/false,
+        GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, /*use_kv_rows=*/false>;
     // need_f16_K/V = false: the kernel reads turbo4 itself
-    launch_fattn<D, ncols1, ncols2>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+    launch_fattn<D, ncols1, ncols2, fattn_turbo4_word, fattn_turbo4_word>
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
 }
 
 template <int D>
@@ -65,7 +67,8 @@ bool ggml_cuda_flash_attn_ext_tile_turbo4_supported(const ggml_tensor * dst) {
 
     return K->type == GGML_TYPE_TURBO4_0 && V->type == GGML_TYPE_TURBO4_0 &&
         (K->ne[0] == 128 || K->ne[0] == 256) /* 512 measured slower than VEC for decode (gemma4) */ && V->ne[0] == K->ne[0] && Q->ne[0] == K->ne[0] &&
-        logit_softcap == 0.0f && dst->src[4] == nullptr; // no sinks: kept out until tested
+        logit_softcap == 0.0f && dst->src[4] == nullptr && // no sinks: kept out until tested
+        dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst); // the loader reads K/V rows in order
 #else
     GGML_UNUSED(dst);
     return false;
