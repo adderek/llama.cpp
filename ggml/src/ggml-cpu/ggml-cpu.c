@@ -1354,7 +1354,7 @@ static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64
     }
 }
 
-// apply the weight scale (src[2]) carried by ggml_mul_mat_ext, broadcast over dst
+// apply the scale of a (src[2]) carried by ggml_mul_mat_ext, broadcast over dst
 static void ggml_compute_forward_mul_mat_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1763,7 +1763,7 @@ static void ggml_mul_mat_id_evict(const struct ggml_tensor * src0, const int64_t
 }
 #endif
 
-// apply the weight scale (src[3]) carried by ggml_mul_mat_id_ext: per-tensor [1],
+// apply the scale of as (src[3]) carried by ggml_mul_mat_id_ext: per-tensor [1],
 // per-expert [n_expert] or per-channel-per-expert [n_out, n_expert], indexed via ids
 static void ggml_compute_forward_mul_mat_id_scale(
         const struct ggml_compute_params * params,
