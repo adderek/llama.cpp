@@ -17,8 +17,8 @@ ggml-org/llama.cpp ──> domvox/llama.cpp-turboquant-hip ──> adderek/llama
 
 - [domvox](https://github.com/domvox/llama.cpp-turboquant-hip) ported TurboQuant KV
   compression to HIP. That fork has since stopped following upstream.
-- This fork took it over, merges **upstream directly** every few weeks (last: 2026-12-01,
-  `8f24c2288`), and has grown well beyond it: ~100 commits of its own.
+- This fork took it over, merges **upstream directly** every few weeks (last: 2026-12-14,
+  `0980447e5`), and has grown well beyond it: ~100 commits of its own.
 - Branch `master` is the one in use. `domvox-main` only tracks domvox for comparison.
 
 ## What is different from upstream
@@ -152,9 +152,16 @@ cache takes 3.8x less memory.
 
 ### 7. Smaller RDNA3 changes
 
-IQ1_M in the MMQ kernels (then disabled there for correctness), BF16 mat-vec tuning, 256-wide
+IQ1_M in the MMQ kernels (then disabled there for correctness), 256-wide
 heads in the MMA FlashAttention kernel, mixed q8_0/q4_0 K/V FlashAttention. History and
 status: [docs/fork/ROCM_RDNA3_PLAN.md](docs/fork/ROCM_RDNA3_PLAN.md).
+
+Taken from upstream in the 2026-12-14 merge instead of the fork's own version: the BF16 mat-vec
+pair accumulation and the RDNA3 MMF cutoff (upstream: 14 columns, fork had 15; neither fork
+change carried a measurement), and the CUDA handling of skipped MUL_MAT_ID slots. Upstream
+(#33618) now zeroes slots with id -1 on every path; the tiering arena writes -1, so the fork's
+own skip/zero code in the CUDA mat-mul kernels was removed (`test-moe-tier` and the
+`test-backend-ops` partial cases pass on it).
 
 Decode is launch-bound on this card (about 1600 kernels per token, GPU idle half the time), so
 the mat-vec path keeps the last two q8_1 quantizations of its inputs and reuses one when a later
@@ -170,8 +177,10 @@ The residual add in front of such an rms_norm is computed in the same kernel as 
 Both together: 84.4 -> 87.9 t/s at depth 0, 81.0 -> 84.5 at 16384 (tg128, one 7900 XTX).
 `softplus(alpha + dt) * a` of the linear-attention layers is one kernel too (1281 -> 1251, no
 broadcast add or mul left in decode): 88.4 -> 90.0 t/s (tg256), bit-identical (`test-add-unary-mul-fusion`).
-The GATED_DELTA_NET kernel applies the sigmoid of beta itself (1251 -> 1221, no standalone
-sigmoid left): +1.1% (tg512), bit-identical (`test-gdn-beta-sigmoid-fusion`).
+The fork's own fusion of `sigmoid(beta)` into GATED_DELTA_NET (1251 -> 1221, +1.1% tg512) was
+dropped in the 2026-12-14 merge: upstream's GDN prologue fusion (#33868) folds the same sigmoid,
+plus the q/k norms and the gate, into the kernel (head size 128); `test-gdn-beta-sigmoid-fusion` went with it, upstream's
+`test-backend-ops` GDN_PROLOGUE cases cover the replacement.
 
 On RDNA3 the MMA FlashAttention kernel (upstream) summed P*V in f16 for every head size but 80
 and 112. Over a long context that sum overflows or loses precision: attention spread evenly
@@ -262,7 +271,6 @@ Registered in ctest; each lives in its own file so upstream merges do not confli
 | `test-mmvq-src1-cache` | a reused q8_1 mat-vec input is never stale: across weights, slots, MUL_MAT_ID, reshapes, in-place writes, graph evaluations, and from the fused rms_norm (with and without the residual add) |
 | `test-sigmoid-gate-fusion` | fused `sigmoid(gate) * x + adds` gives the bits of the unfused kernels |
 | `test-add-unary-mul-fusion` | fused `op(x + bias) * g` gives the bits of the unfused kernels |
-| `test-gdn-beta-sigmoid-fusion` | GATED_DELTA_NET applying `sigmoid(beta)` itself gives the bits of the unfused kernels, snapshot-copy fusion included |
 | `test-fattn-long-kv` | FlashAttention evenly spread over 32k KV positions returns the value, not inf or a 20-67% error: the RDNA3 MMA kernel used to sum P*V in f16 |
 | `test-fattn-mla` | FlashAttention with the DeepSeek MLA head sizes (K 576, V 512, V a view of K) is supported on the GPU and returns the exact mean of V for uniform weights |
 | `test-mul-mat-f16-range` | mat-muls whose results pass the f16 range stay finite: Q6_K / Q2_K / F16 at large batch (the RDNA3 hipBLAS path wrote f16), Q4_1 / Q5_1 at one row (half2 block-scale product) |

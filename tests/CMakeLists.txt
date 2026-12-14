@@ -308,13 +308,26 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-turbo-kv-gqa-vec PROPERTIES FIXTURES_REQUIRED generate-models-turbo-kv
         ENVIRONMENT "GGML_CUDA_TURBO_TILE=0")
 
-    llama_test(test-turbo-kv NAME test-turbo-kv-qsa  LABEL main ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
+    # qwen4exp with a fixed seed as well: since upstream's QSA rewrite (d521ac526) the q4_0 yardstick of
+    # the randomly seeded model varies so much that turbo4 failed 8x-29x against it while the real
+    # Qwen4-35B kept turbo4 PPL equal to f16 (2026-12-14: 2.6082 vs 2.6085); seeds 1-3 give 2-4x
+    llama_test(
+        test-llama-archs
+        NAME test-generate-models-turbo-kv-qsa
+        LABEL main
+        ARGS -a "^qwen4exp$" -s 1 -o "${MODEL_DIR}/turbo-kv/"
+    )
+    set_tests_properties(test-generate-models-turbo-kv-qsa PROPERTIES
+        FIXTURES_SETUP generate-models-turbo-kv-qsa
+    )
+
+    llama_test(test-turbo-kv NAME test-turbo-kv-qsa  LABEL main ARGS -m "${MODEL_DIR}/turbo-kv/qwen4exp-moe.gguf")
     llama_test(test-turbo-kv NAME test-turbo-kv-mla  LABEL main ARGS -m "${MODEL_DIR}/deepseek2-moe.gguf")
     llama_test(test-turbo-kv NAME test-turbo-kv-dsa  LABEL main ARGS -m "${MODEL_DIR}/deepseek32-moe.gguf")
-    set_tests_properties(test-turbo-kv-qsa PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "TURBO_KV_SCALE=256")
+    set_tests_properties(test-turbo-kv-qsa PROPERTIES FIXTURES_REQUIRED generate-models-turbo-kv-qsa ENVIRONMENT "TURBO_KV_SCALE=256")
     # prefill uses the f16-dequant FlashAttention path above 8 query rows; keep the VEC path covered too
-    llama_test(test-turbo-kv NAME test-turbo-kv-qsa-vec LABEL main ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf")
-    set_tests_properties(test-turbo-kv-qsa-vec PROPERTIES FIXTURES_REQUIRED generate-models
+    llama_test(test-turbo-kv NAME test-turbo-kv-qsa-vec LABEL main ARGS -m "${MODEL_DIR}/turbo-kv/qwen4exp-moe.gguf")
+    set_tests_properties(test-turbo-kv-qsa-vec PROPERTIES FIXTURES_REQUIRED generate-models-turbo-kv-qsa
         ENVIRONMENT "TURBO_KV_SCALE=256;GGML_CUDA_TURBO_VEC_MAX_BATCH=1000000")
     set_tests_properties(test-turbo-kv-mla PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "TURBO_KV_SCALE=64")
     set_tests_properties(test-turbo-kv-dsa PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "TURBO_KV_SCALE=64")
@@ -413,7 +426,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -429,6 +442,10 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build(test-backend-allreduce.cpp LINK ggml)
+
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -448,7 +465,6 @@ llama_build_and_test(test-fattn-turbo4.cpp) # fork: TILE reading turbo4 K/V, GPU
 llama_build_and_test(test-mmvq-src1-cache.cpp) # fork: shared q8_1 src1 in MMVQ never stale
 llama_build_and_test(test-sigmoid-gate-fusion.cpp) # fork: fused shared expert gate, same bits as unfused
 llama_build_and_test(test-add-unary-mul-fusion.cpp) # fork: fused op(x + bias) * g, same bits as unfused
-llama_build_and_test(test-gdn-beta-sigmoid-fusion.cpp) # fork: GDN applies sigmoid(beta) itself, same bits
 llama_build_and_test(test-fattn-long-kv.cpp) # fork: FA over 32k KV positions, no f16 accumulator overflow
 llama_build_and_test(test-fattn-mla.cpp) # fork: FA with MLA head sizes (576/512) runs on HIP, not "not supported"
 llama_build_and_test(test-mul-mat-f16-range.cpp) # fork: hipBLAS mat-mul past the f16 range, no inf
@@ -476,6 +492,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

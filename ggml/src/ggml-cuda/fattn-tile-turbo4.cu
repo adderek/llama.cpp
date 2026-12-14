@@ -16,8 +16,8 @@ static void launch_fattn_tile_turbo4(ggml_backend_cuda_context & ctx, ggml_tenso
     const int        warp_size      = 32;
     const int        cc             = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
-    const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (D, D, cols_per_block, cc) / warp_size;
-    const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(D, D, cols_per_block, cc);
+    const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, D, D, cols_per_block, cc) / warp_size;
+    const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, D, D, cols_per_block, cc);
 
     fattn_kernel_t fattn_kernel = flash_attn_tile<D, D, ncols1, ncols2, /*use_logit_softcap=*/false, /*bias_indexed=*/false,
         GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, /*use_kv_rows=*/false>;
