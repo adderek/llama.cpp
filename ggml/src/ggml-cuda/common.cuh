@@ -1339,6 +1339,9 @@ struct ggml_backend_cuda_context {
         uint64_t      used   = 0; // mmvq_src1_tick of the last hit or fill, for LRU replacement
         bool          alloc_failed = false; // out of VRAM once: the slot stays empty, never retried
     } mmvq_src1_cache[2];
+    // fork: grid barrier of the fused hyper-connection mix (hc-mix.cu) and its resident block count
+    unsigned int * hc_mix_barrier = nullptr;
+    int            hc_mix_max_blocks = 0;
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

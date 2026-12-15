@@ -1,3 +1,4 @@
+#include "hc-mix.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -1955,8 +1956,74 @@ static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer,
     return ggml_cuda_mmvq_reader(cgraph, i_producer, t, cc) != nullptr;
 }
 
+// fork: qwen4exp's hyper-connection mix for one token, MUL_MAT(W_di) SCALE VIEW SILU MUL_MAT(W_up) RESHAPE
+// DSV4_HC_PRE(gated) in one kernel (hc-mix.cu). Returns the nodes to skip, 0 when the pattern does not match.
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_HC_MIX") != nullptr;
+    if (disabled || i + 6 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm1  = cgraph->nodes[i];
+    ggml_tensor * sc   = cgraph->nodes[i + 1];
+    ggml_tensor * vw   = cgraph->nodes[i + 2];
+    ggml_tensor * silu = cgraph->nodes[i + 3];
+    ggml_tensor * mm2  = cgraph->nodes[i + 4];
+    ggml_tensor * rs   = cgraph->nodes[i + 5];
+    ggml_tensor * pre  = cgraph->nodes[i + 6];
+    if (mm1->op != GGML_OP_MUL_MAT || sc->op != GGML_OP_SCALE || vw->op != GGML_OP_VIEW ||
+            silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+            mm2->op != GGML_OP_MUL_MAT || rs->op != GGML_OP_RESHAPE || pre->op != GGML_OP_DSV4_HC_PRE) {
+        return 0;
+    }
+    const ggml_tensor * w_di = mm1->src[0];
+    const ggml_tensor * x1   = mm1->src[1];
+    const ggml_tensor * w_up = mm2->src[0];
+    const ggml_tensor * xn   = pre->src[0];
+    if (sc->src[0] != mm1 || vw->src[0] != sc || silu->src[0] != vw || mm2->src[1] != silu || rs->src[0] != mm2 ||
+            pre->src[1] != rs || ggml_get_op_params_i32(pre, 1) == 0 || ggml_get_op_params_f32(sc, 1) != 0.0f ||
+            w_di->type != GGML_TYPE_Q8_0 || w_up->type != GGML_TYPE_Q8_0 || ggml_cuda_is_tq_weight_type(w_di->type) ||
+            x1->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+            silu->type != GGML_TYPE_F32 || mm2->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
+            xn->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const int64_t n_embd = xn->ne[0];
+    const int64_t hc     = xn->ne[1];
+    // one token, contiguous, the view is the first n_lo rows, xn is the bytes mm1 reads
+    if (x1->ne[1] != 1 || x1->ne[2] != 1 || x1->ne[3] != 1 || xn->ne[2] != 1 || xn->ne[3] != 1 ||
+            !ggml_is_contiguous(x1) || !ggml_is_contiguous(xn) || xn->data != x1->data ||
+            !ggml_is_contiguous(sc) || !ggml_is_contiguous(pre) ||
+            vw->view_offs != 0 || vw->ne[0] != w_up->ne[0] || vw->ne[1] != 1 ||
+            !ggml_cuda_hc_mix_supported((int) n_embd, (int) hc, w_di->ne[0], w_di->ne[1], w_up->ne[0]) ||
+            w_up->ne[1] != hc*n_embd) {
+        return 0;
+    }
+    // the intermediates have no other readers (the scale output does: the inject view, so it is written)
+    if (!ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 3, 1) ||
+            !ggml_node_has_n_uses(cgraph, i + 4, 1) || ggml_node_get_use_count(cgraph, i + 5) != 1 ||
+            (mm1->flags & GGML_TENSOR_FLAG_OUTPUT) || (silu->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            (mm2->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    block_q8_1 * mixed_q = nullptr;
+    if (const ggml_tensor * reader = ggml_cuda_mmvq_reader(cgraph, i + 6, pre, cc)) {
+        if (ggml_cuda_mmvq_q8_1_flat(reader, pre)) {
+            mixed_q = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(*cuda_ctx, reader, cuda_ctx->stream());
+        }
+    }
+    if (!ggml_cuda_hc_mix_q8_0(*cuda_ctx, w_di, x1, sc, ggml_get_op_params_f32(sc, 0), w_up,
+                               (const float *) xn->data, (int) n_embd, pre, mixed_q, ggml_get_op_params_f32(pre, 0))) {
+        return 0;
+    }
+    return 6;
+}
+
 // try and fuse nodes and return the number of nodes to skip; -1: node i ran alone, skip nothing
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

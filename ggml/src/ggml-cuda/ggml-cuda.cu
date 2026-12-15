@@ -1011,6 +1011,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(c.buf));
         }
     }
+    if (hc_mix_barrier != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(hc_mix_barrier));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
