@@ -943,11 +943,13 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     }
 }
 
-// fork: SILU that also writes the q8_1 rows a following mat-vec reads (MMVQ src1 cache), so the
-// mat-vec launches no quantize. Same arithmetic as op_silu followed by quantize_q8_1: the f32 result
-// and the q8_1 blocks are bit-identical. One block per row; a warp covers one q8_1 block a step.
+// fork: q8_1 producers. SILU / SWIGLU that also write the q8_1 rows a following mat-vec reads (MMVQ
+// src1 cache), so the mat-vec launches no quantize. Same arithmetic as the plain op followed by
+// quantize_q8_1: the f32 result and the q8_1 blocks are bit-identical.
 #include "mmvq.cuh"
+#include "quantize.cuh"
 
+// one block per row, padded with zeros to ncols_padded; a warp covers one q8_1 block a step
 template <int block_size>
 static __global__ void silu_q8_1_f32(const float * x, float * dst, block_q8_1 * y, const int ncols,
                                      const int ncols_padded, const int64_t stride_row) {
@@ -962,14 +964,7 @@ static __global__ void silu_q8_1_f32(const float * x, float * dst, block_q8_1 * 
             xi       = op_silu(x[col]);
             dst[col] = xi;
         }
-        float amax = warp_reduce_max<QK8_1>(fabsf(xi));
-        const float  d = amax / 127.0f;
-        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-        const int  sum = warp_reduce_sum<QK8_1, true>((int) q);
-        y[col / QK8_1].qs[col % QK8_1] = q;
-        if (col % QK8_1 == 0) {
-            y[col / QK8_1].ds = make_half2(d, d * sum);
-        }
+        quantize_q8_1_warp_store(y, col, xi);
     }
 }
 
@@ -989,5 +984,49 @@ bool ggml_cuda_op_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     constexpr int block_size = 256;
     silu_q8_1_f32<block_size><<<dst->ne[1], block_size, 0, stream>>>(
         (const float *) src->data, (float *) dst->data, y, ncols, ncols_padded, src->nb[1] / sizeof(float));
+    return true;
+}
+
+// element i of dst is q8_1 value i: the reader's rows are contiguous and need no padding
+static __global__ void swiglu_q8_1_f32(const float * x, const float * g, float * dst, block_q8_1 * y,
+                                       const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return; // k % 32 == 0: whole warps leave
+    }
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+    const float v = op_silu(x[j0]) * g[j1];
+    dst[i] = v;
+    quantize_q8_1_warp_store(y, i, v);
+}
+
+bool ggml_cuda_op_swiglu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * reader) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (dst->type != GGML_TYPE_F32 || src0->type != GGML_TYPE_F32 || (src1 && src1->type != GGML_TYPE_F32) ||
+        !ggml_is_contiguous(dst) || !ggml_is_contiguous_1(src0) || src0->nb[0] != sizeof(float) ||
+        (src1 && (!ggml_is_contiguous_1(src1) || src1->nb[0] != sizeof(float))) ||
+        !ggml_cuda_mmvq_q8_1_flat(reader, dst)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(ctx, reader, stream);
+    if (y == nullptr) {
+        return false;
+    }
+    const int64_t nc      = src1 ? src0->ne[0] : src0->ne[0] / 2;
+    const int32_t swapped = ((const int32_t *) dst->op_params)[1];
+    const float * x = (const float *) src0->data;
+    const float * g = src1 ? (const float *) src1->data : x;
+    if (!src1) {
+        x += swapped ? nc : 0;
+        g += swapped ? 0 : nc;
+    }
+    const int64_t o0 = src0->nb[1] / sizeof(float);
+    const int64_t o1 = src1 ? src1->nb[1] / sizeof(float) : o0;
+    const int64_t k  = ggml_nelements(dst);
+    swiglu_q8_1_f32<<<(k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
+        x, g, (float *) dst->data, y, k, nc, o0, o1);
     return true;
 }

@@ -1928,9 +1928,10 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 // fork: whether a mat-vec later in the graph will quantize `t` for MMVQ, so that a fused rms_norm
 // producing `t` should write the q8_1 copy as well. A wrong guess costs one extra write of a
 // q8_1 row, never correctness: MMVQ checks the cache key itself.
-static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc) {
+// The src1 (as the mat-vec sees it) of the first such mat-vec, or nullptr.
+static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc) {
     if (!ggml_cuda_mmvq_src1_cache_enabled() || t->ne[1]*t->ne[2]*t->ne[3] > MMVQ_MAX_BATCH_SIZE) {
-        return false;
+        return nullptr;
     }
     const int i_end = std::min(cgraph->n_nodes, i_producer + 16);
     for (int j = i_producer + 1; j < i_end; ++j) {
@@ -1944,10 +1945,14 @@ static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer,
         }
         if (src1 == t && ggml_is_quantized(n->src[0]->type) && !ggml_cuda_is_tq_weight_type(n->src[0]->type) &&
             ggml_cuda_should_use_mmvq(n->src[0]->type, cc, n->src[1]->ne[1])) {
-            return true;
+            return n->src[1];
         }
     }
-    return false;
+    return nullptr;
+}
+
+static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc) {
+    return ggml_cuda_mmvq_reader(cgraph, i_producer, t, cc) != nullptr;
 }
 
 // try and fuse nodes and return the number of nodes to skip; -1: node i ran alone, skip nothing
@@ -2399,6 +2404,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_mmvq_will_read(cgraph, i, node, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
             ggml_cuda_op_silu_q8_1(*cuda_ctx, node)) {
         return -1;
+    }
+    if (node->op == GGML_OP_DSV4_HC_PRE || (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU)) {
+        const ggml_tensor * reader = ggml_cuda_mmvq_reader(cgraph, i, node, ggml_cuda_info().devices[cuda_ctx->device].cc);
+        if (reader && (node->op == GGML_OP_DSV4_HC_PRE ? ggml_cuda_op_dsv4_hc_pre_q8_1(*cuda_ctx, node, reader)
+                                                       : ggml_cuda_op_swiglu_q8_1(*cuda_ctx, node, reader))) {
+            return -1;
+        }
     }
 
     // mul_mat + scale (no bias): the mat-vec multiplies its rows on the way out. Qwen4's

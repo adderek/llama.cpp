@@ -15,6 +15,9 @@ bool         ggml_cuda_mmvq_src1_cache_enabled();
 size_t       ggml_cuda_mmvq_q8_1_size(const ggml_tensor * src1);
 const void * ggml_cuda_mmvq_src1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream);
 void *       ggml_cuda_mmvq_src1_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream);
+// fork: whether q8_1 value i of the mat-vec input `reader` is element i of the contiguous `t` (same bytes,
+// reader rows need no padding), so a producer of t can write the q8_1 rows element by element
+bool         ggml_cuda_mmvq_q8_1_flat(const ggml_tensor * reader, const ggml_tensor * t);
 
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);

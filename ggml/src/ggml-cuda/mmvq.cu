@@ -1703,6 +1703,12 @@ const void * ggml_cuda_mmvq_src1_cache_find(ggml_backend_cuda_context & ctx, con
     return nullptr;
 }
 
+bool ggml_cuda_mmvq_q8_1_flat(const ggml_tensor * reader, const ggml_tensor * t) {
+    return reader != nullptr && reader->type == GGML_TYPE_F32 && reader->data == t->data &&
+           ggml_is_contiguous(t) && mmvq_src1_unpadded_contiguous(reader->ne, reader->nb) &&
+           ggml_nelements(reader) == ggml_nelements(t);
+}
+
 void * ggml_cuda_mmvq_src1_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream) {
     if (!ggml_cuda_mmvq_src1_cache_enabled()) {
         return nullptr;

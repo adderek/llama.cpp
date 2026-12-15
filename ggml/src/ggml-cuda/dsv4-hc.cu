@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "mmvq.cuh"
+#include "quantize.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -101,11 +103,13 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+// q8: also write dst as q8_1 rows (y) for the mat-vec that reads it; needs a contiguous dst
+template <bool gated, bool q8, typename T>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
         T * dst,
+        block_q8_1 * y,
         int64_t n_embd,
         int64_t hc,
         int64_t n_tokens,
@@ -144,6 +148,9 @@ static __global__ void dsv4_hc_pre(
     }
 
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    if constexpr (q8) {
+        quantize_q8_1_warp_store(y, ir, scale * sum); // n_embd*n_tokens % 32 == 0: whole warps return above
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -293,7 +300,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, block_q8_1 * y = nullptr) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -317,14 +324,27 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    auto kernel = y ? (gated ? dsv4_hc_pre<true, true, T> : dsv4_hc_pre<false, true, T>)
+                    : (gated ? dsv4_hc_pre<true, false, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
-            (const T *) x->data, (const T *) weights->data, (T *) dst->data,
+            (const T *) x->data, (const T *) weights->data, (T *) dst->data, y,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
             nbd0 / sizeof(T), nbd1 / sizeof(T),
             scale);
+}
+
+bool ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * reader) {
+    if (dst->type != GGML_TYPE_F32 || !ggml_cuda_mmvq_q8_1_flat(reader, dst)) {
+        return false;
+    }
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(ctx, reader, ctx.stream());
+    if (y == nullptr) {
+        return false;
+    }
+    dsv4_hc_pre_cuda<float>(ctx, dst, y);
+    return true;
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

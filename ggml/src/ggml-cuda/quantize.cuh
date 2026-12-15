@@ -11,6 +11,20 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
+// fork: the 32 lanes of a warp hold the 32 values of one q8_1 block (lane l: value i_cont, i_cont % 32 == l)
+// and store it; same arithmetic as quantize_q8_1, so a producer kernel that calls this writes the bytes
+// the separate quantize would. All 32 lanes must be active.
+static __device__ __forceinline__ void quantize_q8_1_warp_store(block_q8_1 * y, const int64_t i_cont, const float xi) {
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+    const int    sum  = warp_reduce_sum<QK8_1, true>((int) q);
+    y[i_cont / QK8_1].qs[i_cont % QK8_1] = q;
+    if (i_cont % QK8_1 == 0) {
+        y[i_cont / QK8_1].ds = make_half2(d, d * sum);
+    }
+}
+
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
 
 void quantize_row_q8_1_cuda(
