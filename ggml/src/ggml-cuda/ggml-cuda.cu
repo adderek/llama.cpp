@@ -2486,8 +2486,19 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// The first node names the graph: llama rebuilds a graph of one shape into the same tensors. A graph of another
+// shape built into the same memory (a speculative verify of 3 tokens after one of 4) has the same first node, so
+// the shape is mixed in: each shape keeps its own captured graph, and alternating shapes reuse their captures
+// (the node properties match again) instead of resetting the warmup and capturing again on every switch.
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    const ggml_tensor * first = cgraph->nodes[0];
+    const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
+    uint64_t h = (uint64_t) cgraph->n_nodes;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        h = h * 1000003u ^ (uint64_t) first->ne[i];
+        h = h * 1000003u ^ (uint64_t) last->ne[i];
+    }
+    return (const void *) ((uintptr_t) first ^ (uintptr_t) (h * 0x9E3779B97F4A7C15ull));
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
