@@ -44,8 +44,24 @@ static __device__ __forceinline__ void hc_mix_grid_barrier(unsigned int * bar) {
 }
 
 // ncols tokens: xq has one q8_1 row of stride_q blocks per token; lo_inject, xn and mixed are contiguous per token
-template <int ncols>
+// optional first part: the residual update before the mix (DSV4_HC_POST, gated, no comb) and the grouped
+// RMS norm of the new residual, writing xn and its q8_1 rows (xq) instead of reading them
+struct hc_mix_post_args {
+    const float * x;          // block output [n_embd, ncols]
+    const float * residual;   // [n_embd, hc, ncols]
+    const float * inject;     // raw scatter weights, hc per token, stride_inject floats apart
+    int           stride_inject;
+    float         gate_out;   // weight = gate_out * sigmoid(inject)
+    float *       res_out;    // new residual [n_embd, hc, ncols]
+    const float * w_norm;     // [n_embd*hc]
+    float *       xn_out;     // [n_embd, hc, ncols]
+    block_q8_1 *  xq_out;     // q8_1 rows of xn_out, stride_q blocks per token
+    float         eps;
+};
+
+template <int ncols, bool with_post>
 static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
+        const hc_mix_post_args post,
         const char * __restrict__ w_di, const int64_t stride_di, const int nrows_di, const int k_di,
         const block_q8_1 * __restrict__ xq, const int stride_q,
         float * __restrict__ lo_inject, const int stride_lo, const float scale_lo,
@@ -61,6 +77,45 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
     __shared__ float      red[ncols][nwarps];
     __shared__ block_q8_1 loq[ncols][HC_MIX_MAX_NLO / QK8_1];
     __shared__ float      gate_s[ncols][HC_MIX_HC * 8];
+
+    if constexpr (with_post) {
+        // phase A: one warp per 32 values of one stream of one token, the same warp before and after the barrier
+        float * partial = (float *) (bar + 2 + HC_MIX_MAX_GROUPS); // sum of squares per 32 values
+        const int upt   = HC_MIX_HC * n_embd / QK8_1;               // units per token
+        const int u     = blockIdx.x*nwarps + warp;
+        float r = 0.0f;
+        if (u < ncols*upt) {
+            const int t  = u / upt;
+            const int c  = (u % upt) / (n_embd / QK8_1);
+            const int e  = (u % (n_embd / QK8_1))*QK8_1 + lane;
+            const int ir = (t*HC_MIX_HC + c)*n_embd + e;
+            const float p = post.gate_out * (1.0f / (1.0f + expf(-post.inject[t*post.stride_inject + c])));
+            r = post.x[t*n_embd + e] * p + post.residual[ir];
+            post.res_out[ir] = r;
+            const float sq = warp_reduce_sum(r * r);
+            if (lane == 0) {
+                partial[u] = sq;
+            }
+        }
+        hc_mix_grid_barrier(bar);
+        if (u < ncols*upt) {
+            const int t  = u / upt;
+            const int c  = (u % upt) / (n_embd / QK8_1);
+            const int e  = (u % (n_embd / QK8_1))*QK8_1 + lane;
+            const int ir = (t*HC_MIX_HC + c)*n_embd + e;
+            const float * ps = partial + (t*HC_MIX_HC + c)*(n_embd / QK8_1);
+            float sq = 0.0f;
+            for (int k = lane; k < n_embd / QK8_1; k += WARP_SIZE) {
+                sq += __hip_atomic_load(ps + k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            sq = warp_reduce_sum(sq);
+            const float scale = rsqrtf(sq / n_embd + post.eps);
+            const float v = scale * r * post.w_norm[c*n_embd + e];
+            post.xn_out[ir] = v;
+            quantize_q8_1_warp_store(post.xq_out + t*stride_q, c*n_embd + e, v);
+        }
+        hc_mix_grid_barrier(bar);
+    }
 
     // phase B: lo_inject = s_lo * W_di . xn, one block per row, one Q8_0 block per thread and token
     const int nb_di = k_di / QK8_0;
@@ -202,7 +257,7 @@ bool ggml_cuda_hc_mix_supported(int n_embd, int hc, int64_t k_di, int64_t nrows_
 bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         const ggml_tensor * w_di, const ggml_tensor * xn_src1, ggml_tensor * lo_inject, float scale_lo,
         const ggml_tensor * w_up, const float * xn, int n_embd,
-        ggml_tensor * mixed, block_q8_1 * mixed_q, float scale_mix) {
+        ggml_tensor * mixed, block_q8_1 * mixed_q, float scale_mix, const ggml_cuda_hc_post_host * post_h) {
     cudaStream_t stream = ctx.stream();
 
     if (ctx.hc_mix_barrier == nullptr) {
@@ -212,12 +267,13 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         if (capture_status != cudaStreamCaptureStatusNone) {
             return false;
         }
-        // barrier count and generation, then one counter per group of 32 columns of mixed
-        CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, (2 + HC_MIX_MAX_GROUPS)*sizeof(unsigned int)));
-        CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, (2 + HC_MIX_MAX_GROUPS)*sizeof(unsigned int), stream));
+        // barrier count and generation, one counter per group of 32 columns of mixed, then the partial sums of squares
+        const size_t n = 2 + HC_MIX_MAX_GROUPS + HC_MIX_MAX_COLS*HC_MIX_HC*HC_MIX_MAX_GROUPS;
+        CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, n*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, n*sizeof(unsigned int), stream));
         // the kernel with the most LDS bounds the resident blocks of all
         int per_sm = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS>, HC_MIX_NT, 0));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS, true>, HC_MIX_NT, 0));
         ctx.hc_mix_max_blocks = per_sm * ggml_cuda_info().devices[ctx.device].nsm;
     }
     if (ctx.hc_mix_max_blocks < 1) {
@@ -232,21 +288,38 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
     const int64_t nrows_di = w_di->ne[1];
     const int64_t n_lo     = w_up->ne[0];
 
-    const void * xq = ggml_cuda_mmvq_src1_cache_find(ctx, xn_src1, stream);
+    hc_mix_post_args post{};
+    const void * xq = nullptr;
     ggml_cuda_pool_alloc<char> xq_alloc(ctx.pool());
-    if (xq == nullptr) {
-        xq_alloc.alloc(ggml_cuda_mmvq_q8_1_size(xn_src1));
-        quantize_row_q8_1_cuda(xn_src1->data, xn_src1->type, xq_alloc.get(), k_di, xn_src1->nb[1] / sizeof(float),
-                               xn_src1->nb[2] / sizeof(float), xn_src1->nb[3] / sizeof(float),
-                               GGML_PAD(k_di, MATRIX_ROW_PADDING), ncols, 1, 1, stream);
-        xq = xq_alloc.get();
+    if (post_h != nullptr) {
+        // the norm is computed here: its q8_1 rows go where the W_di mat-vec would look for them
+        void * y = ggml_cuda_mmvq_src1_cache_reserve(ctx, xn_src1, stream);
+        if (y == nullptr) {
+            y = xq_alloc.alloc(ggml_cuda_mmvq_q8_1_size(xn_src1));
+        }
+        post = { post_h->x, post_h->residual, post_h->inject, post_h->stride_inject, post_h->gate_out,
+                 post_h->res_out, post_h->w_norm, post_h->xn_out, (block_q8_1 *) y, post_h->eps };
+        xq = y;
+    } else {
+        xq = ggml_cuda_mmvq_src1_cache_find(ctx, xn_src1, stream);
+        if (xq == nullptr) {
+            xq_alloc.alloc(ggml_cuda_mmvq_q8_1_size(xn_src1));
+            quantize_row_q8_1_cuda(xn_src1->data, xn_src1->type, xq_alloc.get(), k_di, xn_src1->nb[1] / sizeof(float),
+                                   xn_src1->nb[2] / sizeof(float), xn_src1->nb[3] / sizeof(float),
+                                   GGML_PAD(k_di, MATRIX_ROW_PADDING), ncols, 1, 1, stream);
+            xq = xq_alloc.get();
+        }
     }
 
     const int nblocks  = (int) std::min<int64_t>(ctx.hc_mix_max_blocks, std::max<int64_t>(nrows_di, n_embd / 8));
+    if (post_h != nullptr && (int64_t) nblocks*(HC_MIX_NT/WARP_SIZE) < (int64_t) ncols*k_di/QK8_1) {
+        return false; // phase A needs one warp per 32 values
+    }
     const int stride_q = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
     const int stride_lo = (int) (lo_inject->nb[1] / sizeof(float));
     auto launch = [&](auto kernel) {
         kernel<<<nblocks, HC_MIX_NT, 0, stream>>>(
+            post,
             (const char *) w_di->data, w_di->nb[1], (int) nrows_di, (int) k_di,
             (const block_q8_1 *) xq, stride_q,
             (float *) lo_inject->data, stride_lo, scale_lo,
@@ -255,11 +328,12 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
             (float *) mixed->data, mixed_q, scale_mix,
             ctx.hc_mix_barrier);
     };
+    const bool wp = post_h != nullptr;
     switch (ncols) {
-        case 1: launch(hc_mix_q8_0<1>); break;
-        case 2: launch(hc_mix_q8_0<2>); break;
-        case 3: launch(hc_mix_q8_0<3>); break;
-        case 4: launch(hc_mix_q8_0<4>); break;
+        case 1: wp ? launch(hc_mix_q8_0<1, true>) : launch(hc_mix_q8_0<1, false>); break;
+        case 2: wp ? launch(hc_mix_q8_0<2, true>) : launch(hc_mix_q8_0<2, false>); break;
+        case 3: wp ? launch(hc_mix_q8_0<3, true>) : launch(hc_mix_q8_0<3, false>); break;
+        case 4: wp ? launch(hc_mix_q8_0<4, true>) : launch(hc_mix_q8_0<4, false>); break;
         default: return false;
     }
     return true;
@@ -272,7 +346,7 @@ bool ggml_cuda_hc_mix_supported(int, int, int64_t, int64_t, int64_t) {
 }
 
 bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, float,
-        const ggml_tensor *, const float *, int, ggml_tensor *, block_q8_1 *, float) {
+        const ggml_tensor *, const float *, int, ggml_tensor *, block_q8_1 *, float, const ggml_cuda_hc_post_host *) {
     return false;
 }
 
