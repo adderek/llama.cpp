@@ -942,3 +942,52 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
 }
+
+// fork: SILU that also writes the q8_1 rows a following mat-vec reads (MMVQ src1 cache), so the
+// mat-vec launches no quantize. Same arithmetic as op_silu followed by quantize_q8_1: the f32 result
+// and the q8_1 blocks are bit-identical. One block per row; a warp covers one q8_1 block a step.
+#include "mmvq.cuh"
+
+template <int block_size>
+static __global__ void silu_q8_1_f32(const float * x, float * dst, block_q8_1 * y, const int ncols,
+                                     const int ncols_padded, const int64_t stride_row) {
+    const int row = blockIdx.x;
+    x   += row*stride_row;
+    dst += (int64_t) row*ncols;
+    y   += (int64_t) row*(ncols_padded/QK8_1);
+
+    for (int col = threadIdx.x; col < ncols_padded; col += block_size) {
+        float xi = 0.0f;
+        if (col < ncols) {
+            xi       = op_silu(x[col]);
+            dst[col] = xi;
+        }
+        float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        const int  sum = warp_reduce_sum<QK8_1, true>((int) q);
+        y[col / QK8_1].qs[col % QK8_1] = q;
+        if (col % QK8_1 == 0) {
+            y[col / QK8_1].ds = make_half2(d, d * sum);
+        }
+    }
+}
+
+bool ggml_cuda_op_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        src->nb[0] != sizeof(float) || src->ne[2] != 1 || src->ne[3] != 1 || !ggml_are_same_shape(src, dst)) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(ctx, dst, stream);
+    if (y == nullptr) {
+        return false;
+    }
+    const int ncols        = dst->ne[0];
+    const int ncols_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
+    constexpr int block_size = 256;
+    silu_q8_1_f32<block_size><<<dst->ne[1], block_size, 0, stream>>>(
+        (const float *) src->data, (float *) dst->data, y, ncols, ncols_padded, src->nb[1] / sizeof(float));
+    return true;
+}

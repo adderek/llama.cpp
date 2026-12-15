@@ -983,6 +983,7 @@ static __global__ void mul_mat_vec_q(
                             result *= x_scales;
                         }
                         result += x_biases[j];
+                        result *= fusion.out_scale;
                         if (use_gate) {
                             float gate_value = tmp_gate[j][i];
                             if constexpr (type == GGML_TYPE_NVFP4) {
@@ -1224,7 +1225,7 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.out_scale != 1.0f;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1798,6 +1799,10 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.shared_stride_col_dst = fusion->shared_dst->nb[1] / ts_dst;
         }
 
+        if (fusion->out_scale != 1.0f) {
+            GGML_ASSERT(!ids && !fusion->gate && !fusion->x_bias && !fusion->shared_up);
+            fusion_local.out_scale = fusion->out_scale;
+        }
         if (fusion->x_bias) {
             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);

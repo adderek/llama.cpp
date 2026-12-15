@@ -2868,6 +2868,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
                 }
 
+                if (nodes_to_skip < 0) {
+                    continue; // the node ran inside ggml_cuda_try_fuse on its own (e.g. a q8_1 producer)
+                }
+
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;

@@ -14,6 +14,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    float out_scale = 1.0f; // a following GGML_OP_SCALE (no bias) folded into the mat-vec
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -28,6 +29,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
+    float out_scale = 1.0f;
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

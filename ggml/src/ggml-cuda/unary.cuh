@@ -31,6 +31,9 @@ void ggml_cuda_op_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// fork: SILU writing the q8_1 rows of the mat-vec that reads it as well (false: not done, run the plain op)
+bool ggml_cuda_op_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_gelu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

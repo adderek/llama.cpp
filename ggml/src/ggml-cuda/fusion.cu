@@ -1950,7 +1950,7 @@ static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer,
     return false;
 }
 
-// try and fuse nodes and return the number of nodes to skip
+// try and fuse nodes and return the number of nodes to skip; -1: node i ran alone, skip nothing
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2390,6 +2390,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (scaled_mm) {
         return 0;
+    }
+
+    // silu producer: when a quantized mat-vec reads the silu output, the silu kernel writes the q8_1
+    // rows into the MMVQ src1 cache as well, and the mat-vec launches no quantize. The f32 output is
+    // still written for its other readers, so no node is skipped. (Qwen4's hyper-connection gate.)
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU &&
+            ggml_cuda_mmvq_will_read(cgraph, i, node, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            ggml_cuda_op_silu_q8_1(*cuda_ctx, node)) {
+        return -1;
+    }
+
+    // mul_mat + scale (no bias): the mat-vec multiplies its rows on the way out. Qwen4's
+    // hyper-connection down/inject projection is scaled by 1/hc twice a layer.
+    if (node->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
+        ggml_tensor * sc = cgraph->nodes[i + 1];
+        if (sc->src[0] == node && ggml_get_op_params_f32(sc, 1) == 0.0f && sc->type == node->type &&
+                ggml_are_same_shape(sc, node) && ggml_is_contiguous(sc) && ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.out_scale = ggml_get_op_params_f32(sc, 0);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, node->src[0], node->src[1], nullptr, sc, &fusion_data);
+            return 1;
+        }
     }
 
     // mul_mat + add
