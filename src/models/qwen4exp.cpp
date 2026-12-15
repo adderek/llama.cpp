@@ -1,3 +1,8 @@
+#include <cmath>
+#include <mutex>
+#include <map>
+#include <sstream>
+#include <fstream>
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -594,6 +599,77 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// Draft head over a vocabulary subset (FR-Spec style): LLAMA_MTP_HEAD_SUBSET names a file of token ids (the
+// frequent tokens, see gen-corpus.sh). Their output rows are gathered once into a tensor on the output's device.
+namespace {
+struct mtp_head_subset {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_tensor *         w   = nullptr; // [n_embd, n_sub], the output's type
+    ggml_tensor *         ids = nullptr; // [n_sub] I32
+};
+}
+
+static const mtp_head_subset * get_mtp_head_subset(const ggml_tensor * output) {
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, mtp_head_subset> cache;
+    const char * path = getenv("LLAMA_MTP_HEAD_SUBSET");
+    // no data yet: a dry run (params fit, reserve without weights) builds the graph too; try again later
+    if (path == nullptr || output == nullptr || output->buffer == nullptr || output->data == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(output);
+    if (it != cache.end()) {
+        return it->second.w ? &it->second : nullptr;
+    }
+    mtp_head_subset & sub = cache[output];
+
+    std::vector<int32_t> ids;
+    {
+        std::ifstream f(path);
+        std::string tok;
+        while (std::getline(f, tok, ',')) {
+            std::stringstream ss(tok);
+            int64_t id;
+            while (ss >> id) {
+                if (id >= 0 && id < output->ne[1]) {
+                    ids.push_back((int32_t) id);
+                }
+            }
+        }
+    }
+    if (ids.empty()) {
+        LLAMA_LOG_WARN("%s: no token ids in %s, full draft head\n", __func__, path);
+        return nullptr;
+    }
+    const int64_t n_sub = (int64_t) ids.size();
+    const size_t  row   = output->nb[1];
+
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    sub.ctx = ggml_init(ip);
+    ggml_tensor * w   = ggml_new_tensor_2d(sub.ctx, output->type, output->ne[0], n_sub);
+    ggml_tensor * idt = ggml_new_tensor_1d(sub.ctx, GGML_TYPE_I32, n_sub);
+    sub.buf = ggml_backend_alloc_ctx_tensors_from_buft(sub.ctx, ggml_backend_buffer_get_type(output->buffer));
+    if (sub.buf == nullptr) {
+        LLAMA_LOG_WARN("%s: cannot allocate the subset head, full draft head\n", __func__);
+        return nullptr;
+    }
+    std::vector<uint8_t> all(ggml_nbytes(output));
+    ggml_backend_tensor_get(output, all.data(), 0, all.size());
+    std::vector<uint8_t> rows((size_t) n_sub * row);
+    for (int64_t i = 0; i < n_sub; ++i) {
+        memcpy(rows.data() + i*row, all.data() + (size_t) ids[i]*row, row);
+    }
+    ggml_backend_tensor_set(w,   rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(idt, ids.data(),  0, ids.size()*sizeof(int32_t));
+    sub.w   = w;
+    sub.ids = idt;
+    LLAMA_LOG_INFO("%s: draft head over %lld of %lld tokens (%.1f MiB) from %s\n", __func__,
+            (long long) n_sub, (long long) output->ne[1], rows.size()/1048576.0, path);
+    return &sub;
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -684,7 +760,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // draft head over a vocabulary subset: logits of the subset rows, the other tokens at -inf
+    const mtp_head_subset * sub = get_mtp_head_subset(model.output);
+    if (sub != nullptr) {
+        const int64_t n_sub = sub->w->ne[1];
+        const int64_t n_out = cur->ne[1];
+        ggml_tensor * ls   = build_lora_mm(sub->w, cur); // [n_sub, n_out]
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, model.output->ne[1], n_out), -INFINITY);
+        full = ggml_set_rows(ctx0, full, ggml_reshape_3d(ctx0, ls, 1, n_sub, n_out), sub->ids);
+        cur  = ggml_reshape_2d(ctx0, full, model.output->ne[1], n_out);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
