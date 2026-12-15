@@ -1659,6 +1659,14 @@ static const ggml_tensor * mmvq_src1_identity(const ggml_tensor * t) {
     return t;
 }
 
+// rows that need no padding to MATRIX_ROW_PADDING, stored one after the other (f32 src1 only)
+static bool mmvq_src1_unpadded_contiguous(const int64_t * ne, const size_t * nb) {
+    if (ne[0] % MATRIX_ROW_PADDING != 0 || nb[0] != sizeof(float)) {
+        return false;
+    }
+    return nb[1] == ne[0]*nb[0] && nb[2] == ne[1]*nb[1] && nb[3] == ne[2]*nb[2];
+}
+
 const void * ggml_cuda_mmvq_src1_cache_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream) {
     if (!ggml_cuda_mmvq_src1_cache_enabled()) {
         return nullptr;
@@ -1667,9 +1675,16 @@ const void * ggml_cuda_mmvq_src1_cache_find(ggml_backend_cuda_context & ctx, con
     const size_t        size = ggml_cuda_mmvq_q8_1_size(src1);
     for (auto & c : ctx.mmvq_src1_cache) {
         bool same = c.gen == ctx.graph_gen && c.tensor == id && c.data == src1->data && c.stream == stream && c.size >= size;
-        for (int i = 0; same && i < 4; ++i) {
-            same = c.ne[i] == src1->ne[i] && c.nb[i] == src1->nb[i];
+        bool same_shape = same;
+        for (int i = 0; same_shape && i < 4; ++i) {
+            same_shape = c.ne[i] == src1->ne[i] && c.nb[i] == src1->nb[i];
         }
+        // A contiguous reshape of the same bytes has the same q8_1 rows when neither shape pads its
+        // rows: the blocks of 32 follow each other in both. The hyper-connection norm writes q8_1 for
+        // [n_embd, hc, T]; the projections after it read [n_embd*hc, T].
+        same = same && (same_shape || (mmvq_src1_unpadded_contiguous(c.ne, c.nb) &&
+                                       mmvq_src1_unpadded_contiguous(src1->ne, src1->nb) &&
+                                       c.ne[0]*c.ne[1]*c.ne[2]*c.ne[3] == ggml_nelements(src1)));
         if (same) {
             c.used = ++ctx.mmvq_src1_tick;
             return c.buf;
