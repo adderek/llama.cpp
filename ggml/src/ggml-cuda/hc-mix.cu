@@ -22,6 +22,7 @@ static constexpr int HC_MIX_NT      = 256;
 static constexpr int HC_MIX_HC      = 4;
 static constexpr int HC_MIX_MAX_NLO = 1024;
 static constexpr int HC_MIX_MAX_COLS = 4;
+static constexpr int HC_MIX_MAX_GROUPS = 1024; // n_embd / 32
 
 // all blocks of the grid must be resident; bar[0] counts arrivals, bar[1] is the generation
 static __device__ __forceinline__ void hc_mix_grid_barrier(unsigned int * bar) {
@@ -59,7 +60,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
 
     __shared__ float      red[ncols][nwarps];
     __shared__ block_q8_1 loq[ncols][HC_MIX_MAX_NLO / QK8_1];
-    __shared__ float      gate_s[ncols][HC_MIX_HC * QK8_1];
+    __shared__ float      gate_s[ncols][HC_MIX_HC * 8];
 
     // phase B: lo_inject = s_lo * W_di . xn, one block per row, one Q8_0 block per thread and token
     const int nb_di = k_di / QK8_0;
@@ -106,9 +107,10 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
 
     hc_mix_grid_barrier(bar);
 
-    // phase C: groups of 32 embedding columns
-    const int ngroups = n_embd / QK8_1;
-    if ((int) blockIdx.x >= ngroups) {
+    // phase C: units of 8 embedding columns, 4 units make the 32 columns of one q8_1 block of mixed
+    constexpr int ue = 8;
+    const int nunits = n_embd / ue;
+    if ((int) blockIdx.x >= nunits) {
         return;
     }
 
@@ -122,13 +124,15 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
     }
     __syncthreads();
 
+    __shared__ bool last_s;
+    unsigned int * group_count = bar + 2;
     const int nb_up = n_lo / QK8_0;
     const int part  = lane % 4; // two of the eight ints of a block
-    for (int g = blockIdx.x; g < ngroups; g += gridDim.x) {
-        const int e0 = g * QK8_1;
-        for (int j = warp; j < HC_MIX_HC * QK8_1; j += nwarps) {
-            const int c = j / QK8_1;
-            const int e = e0 + j % QK8_1;
+    for (int u = blockIdx.x; u < nunits; u += gridDim.x) {
+        const int e0 = u * ue;
+        for (int j = warp; j < HC_MIX_HC * ue; j += nwarps) {
+            const int c = j / ue;
+            const int e = e0 + j % ue;
             const block_q8_0 * xr = (const block_q8_0 *) (w_up + (int64_t) (c*n_embd + e)*stride_up);
             float tmp[ncols] = {0.0f};
             for (int kb = lane / 4; kb < nb_up; kb += WARP_SIZE / 4) {
@@ -152,20 +156,38 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
             }
         }
         __syncthreads();
-        if (warp < ncols) {
-            const int t = warp;
-            const int e = e0 + lane;
+        if (tid < ncols * ue) {
+            const int t = tid / ue;
+            const int k = tid % ue;
+            const int e = e0 + k;
             float sum = 0.0f;
 #pragma unroll
             for (int c = 0; c < HC_MIX_HC; ++c) {
                 const float xv = xn[(t*HC_MIX_HC + c)*n_embd + e];
-                const float wv = 1.0f / (1.0f + expf(-gate_s[t][c*QK8_1 + lane]));
+                const float wv = 1.0f / (1.0f + expf(-gate_s[t][c*ue + k]));
                 sum += xv * wv;
             }
-            const float m = scale_mix * sum;
-            mixed[t*n_embd + e] = m;
-            if (mixed_q != nullptr) {
-                quantize_q8_1_warp_store(mixed_q, t*n_embd + e, m);
+            mixed[t*n_embd + e] = scale_mix * sum;
+        }
+        if (mixed_q != nullptr) {
+            // the last of the 4 units of a group quantizes its 32 columns
+            const int g = e0 / QK8_1;
+            __syncthreads();
+            if (tid == 0) {
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                const unsigned int n = __hip_atomic_fetch_add(group_count + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                last_s = n == QK8_1/ue - 1;
+                if (last_s) {
+                    __hip_atomic_store(group_count + g, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (last_s) {
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                if (warp < ncols) {
+                    const int i = warp*n_embd + g*QK8_1 + lane;
+                    quantize_q8_1_warp_store(mixed_q, i, __hip_atomic_load(mixed + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+                }
             }
         }
         __syncthreads();
@@ -173,7 +195,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
 }
 
 bool ggml_cuda_hc_mix_supported(int n_embd, int hc, int64_t k_di, int64_t nrows_di, int64_t n_lo) {
-    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
+    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= HC_MIX_MAX_GROUPS && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
            n_lo % QK8_1 == 0 && n_lo <= HC_MIX_MAX_NLO && nrows_di == n_lo + hc;
 }
 
@@ -190,8 +212,9 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         if (capture_status != cudaStreamCaptureStatusNone) {
             return false;
         }
-        CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, 2*sizeof(unsigned int)));
-        CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, 2*sizeof(unsigned int), stream));
+        // barrier count and generation, then one counter per group of 32 columns of mixed
+        CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, (2 + HC_MIX_MAX_GROUPS)*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, (2 + HC_MIX_MAX_GROUPS)*sizeof(unsigned int), stream));
         // the kernel with the most LDS bounds the resident blocks of all
         int per_sm = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS>, HC_MIX_NT, 0));
@@ -219,7 +242,7 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         xq = xq_alloc.get();
     }
 
-    const int nblocks  = (int) std::min<int64_t>(ctx.hc_mix_max_blocks, std::max<int64_t>(nrows_di, n_embd / QK8_1));
+    const int nblocks  = (int) std::min<int64_t>(ctx.hc_mix_max_blocks, std::max<int64_t>(nrows_di, n_embd / 8));
     const int stride_q = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
     const int stride_lo = (int) (lo_inject->nb[1] / sizeof(float));
     auto launch = [&](auto kernel) {
