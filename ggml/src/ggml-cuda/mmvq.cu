@@ -676,6 +676,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst == 1 && small_k) {
+        return nwarps; // one row per warp, see should_use_small_k
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -1349,7 +1352,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                GGML_CUDA_CC_IS_RDNA(cc)) {
+                (GGML_CUDA_CC_IS_RDNA(cc) && table_id != MMVQ_PARAMETERS_RDNA3_0)) {
+            use = false;
+        }
+        // RDNA3 runs 8 warps a row for the simple types: with a short K (Qwen4's hyper-connection
+        // up-projection, K = 256: one warp covers it in one pass) seven warps idle, and the matrix
+        // of 8192 rows ran at ~160 GB/s. One row per warp instead.
+        if (table_id == MMVQ_PARAMETERS_RDNA3_0 && (c_ncols_dst != 1 || nwarps != 8)) {
             use = false;
         }
 
