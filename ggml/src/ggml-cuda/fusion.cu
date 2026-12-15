@@ -1956,7 +1956,7 @@ static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer,
     return ggml_cuda_mmvq_reader(cgraph, i_producer, t, cc) != nullptr;
 }
 
-// fork: qwen4exp's hyper-connection mix for one token, MUL_MAT(W_di) SCALE VIEW SILU MUL_MAT(W_up) RESHAPE
+// fork: qwen4exp's hyper-connection mix for 1-4 tokens, MUL_MAT(W_di) SCALE VIEW SILU MUL_MAT(W_up) RESHAPE
 // DSV4_HC_PRE(gated) in one kernel (hc-mix.cu). Returns the nodes to skip, 0 when the pattern does not match.
 static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool disabled = getenv("GGML_CUDA_NO_HC_MIX") != nullptr;
@@ -1989,11 +1989,12 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
     }
     const int64_t n_embd = xn->ne[0];
     const int64_t hc     = xn->ne[1];
-    // one token, contiguous, the view is the first n_lo rows, xn is the bytes mm1 reads
-    if (x1->ne[1] != 1 || x1->ne[2] != 1 || x1->ne[3] != 1 || xn->ne[2] != 1 || xn->ne[3] != 1 ||
+    // up to 4 tokens, contiguous, the view is the first n_lo rows, xn is the bytes mm1 reads
+    const int64_t nt = x1->ne[1];
+    if (nt < 1 || nt > 4 || x1->ne[2] != 1 || x1->ne[3] != 1 || xn->ne[2] != nt || xn->ne[3] != 1 ||
             !ggml_is_contiguous(x1) || !ggml_is_contiguous(xn) || xn->data != x1->data ||
             !ggml_is_contiguous(sc) || !ggml_is_contiguous(pre) ||
-            vw->view_offs != 0 || vw->ne[0] != w_up->ne[0] || vw->ne[1] != 1 ||
+            vw->view_offs != 0 || vw->ne[0] != w_up->ne[0] || vw->ne[1] != nt || vw->nb[1] != sc->nb[1] ||
             !ggml_cuda_hc_mix_supported((int) n_embd, (int) hc, w_di->ne[0], w_di->ne[1], w_up->ne[0]) ||
             w_up->ne[1] != hc*n_embd) {
         return 0;
