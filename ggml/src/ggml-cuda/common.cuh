@@ -1342,6 +1342,8 @@ struct ggml_backend_cuda_context {
     // fork: grid barrier of the fused hyper-connection mix (hc-mix.cu) and its resident block count
     unsigned int * hc_mix_barrier = nullptr;
     int            hc_mix_max_blocks = 0;
+    // fork: resident block count of the fused shared expert (shexp-fused.cu), which shares that barrier
+    int            shexp_max_blocks = 0;
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 

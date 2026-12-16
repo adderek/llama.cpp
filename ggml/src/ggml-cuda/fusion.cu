@@ -1,4 +1,5 @@
 #include "hc-mix.cuh"
+#include "shexp-fused.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
@@ -2089,12 +2090,148 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
     return im + 6 - i;
 }
 
+// MUL_MAT(gate) MUL_MAT(up) SWIGLU MUL_MAT(down) MUL_MAT(gate_inp) SIGMOID MUL ADD at i: qwen4exp's shared expert added to
+// the routed experts' sum. Batch-size independent (also used for the allocation dependencies).
+static bool ggml_cuda_shexp_match(const ggml_cgraph * cgraph, int i) {
+    if (i < 0 || i + 7 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * const * n = cgraph->nodes + i;
+    const ggml_tensor * gate = n[0];
+    const ggml_tensor * up   = n[1];
+    const ggml_tensor * glu  = n[2];
+    const ggml_tensor * down = n[3];
+    const ggml_tensor * sgm  = n[4];
+    const ggml_tensor * sig  = n[5];
+    const ggml_tensor * mul  = n[6];
+    const ggml_tensor * add  = n[7];
+    if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT ||
+            sgm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    const ggml_tensor * x   = gate->src[1];
+    const ggml_tensor * moe = add->src[0];
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || ggml_get_op_params_f32(glu, 3) != 0.0f ||
+            glu->src[0] != gate || glu->src[1] != up || up->src[1] != x || sgm->src[1] != x || down->src[1] != glu ||
+            sig->src[0] != sgm || mul->src[0] != down || mul->src[1] != sig || add->src[1] != mul) {
+        return false;
+    }
+    for (const ggml_tensor * mm : { gate, up, down, sgm }) {
+        if (ggml_get_src_scale(mm, 0) || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE) {
+            return false;
+        }
+    }
+    const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * wd = down->src[0];
+    const ggml_tensor * ws = sgm->src[0];
+    if (wg->type != GGML_TYPE_Q8_0 || wu->type != GGML_TYPE_Q8_0 || wd->type != GGML_TYPE_Q8_0 || ws->type != GGML_TYPE_F32 ||
+            !ggml_is_matrix(wg) || !ggml_are_same_shape(wg, wu) || wg->nb[1] != wu->nb[1] || !ggml_is_matrix(wd) ||
+            wd->ne[0] != wg->ne[1] || wd->ne[1] != wg->ne[0] || ggml_nelements(ws) != wg->ne[0] || ws->ne[1] != 1 ||
+            !ggml_is_contiguous(ws) || !ggml_cuda_shexp_supported((int) wg->ne[0], (int) wg->ne[1])) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || moe->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            x->ne[0] != wg->ne[0] || x->nb[0] != sizeof(float) || x->ne[2] != 1 || x->ne[3] != 1 ||
+            !ggml_is_contiguous(moe) || !ggml_is_contiguous(add) || !ggml_are_same_shape(moe, add) || add->ne[0] != x->ne[0] ||
+            add->ne[1] != x->ne[1] || add->ne[2] != 1 || add->ne[3] != 1) {
+        return false;
+    }
+    // the intermediates have no other readers
+    for (int k = 0; k < 7; ++k) {
+        if (!ggml_node_has_n_uses(cgraph, i + k, 1) || (n[k]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the shared expert at i, or the routed experts' weighted sum at i followed by it: the number of nodes after i, or 0
+static int ggml_cuda_shexp_span(const ggml_cgraph * cgraph, int i, ggml_cuda_moe_weighted_reduction_match * red_out = nullptr) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_MUL_MAT) {
+        return ggml_cuda_shexp_match(cgraph, i) ? 7 : 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match red;
+    if (node->op != GGML_OP_MUL || !ggml_cuda_match_moe_weighted_reduction(cgraph, i, red) || red.expert_scale != nullptr ||
+            red.experts->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const int is = i + red.node_count;
+    if (!ggml_cuda_shexp_match(cgraph, is) || cgraph->nodes[is + 7]->src[0] != red.dst || !ggml_node_has_n_uses(cgraph, is - 1, 1) ||
+            (red.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    if (red_out != nullptr) {
+        *red_out = red;
+    }
+    return is + 7 - i;
+}
+
+static int ggml_cuda_try_fuse_shexp(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled     = getenv("GGML_CUDA_NO_SHEXP_FUSED") != nullptr;
+    static const bool disabled_red = getenv("GGML_CUDA_NO_SHEXP_FUSED_MOE") != nullptr;
+    if (disabled || (disabled_red && cgraph->nodes[i]->op == GGML_OP_MUL)) {
+        return 0;
+    }
+    ggml_cuda_moe_weighted_reduction_match red;
+    const int span = ggml_cuda_shexp_span(cgraph, i, &red);
+    if (span == 0) {
+        return 0;
+    }
+    const bool with_red = cgraph->nodes[i]->op == GGML_OP_MUL;
+    const int  is       = i + span - 7;
+    const ggml_tensor * gate = cgraph->nodes[is];
+    const ggml_tensor * up   = cgraph->nodes[is + 1];
+    const ggml_tensor * down = cgraph->nodes[is + 3];
+    const ggml_tensor * sgm  = cgraph->nodes[is + 4];
+    ggml_tensor *       add  = cgraph->nodes[is + 7];
+    const ggml_tensor * x    = gate->src[1];
+
+    ggml_cuda_shexp_host p{};
+    p.ncols       = (int) x->ne[1];
+    p.n_embd      = (int) x->ne[0];
+    p.n_ff        = (int) gate->src[0]->ne[1];
+    p.x_tensor    = x;
+    p.x           = (const float *) x->data;
+    p.stride_x    = (int) (x->nb[1] / sizeof(float));
+    p.w_gate      = (const char *) gate->src[0]->data;
+    p.w_up        = (const char *) up->src[0]->data;
+    p.stride_gu   = gate->src[0]->nb[1];
+    p.w_sg        = (const float *) sgm->src[0]->data;
+    p.w_down      = (const char *) down->src[0]->data;
+    p.stride_down = down->src[0]->nb[1];
+    p.dst         = (float *) add->data;
+    p.stride_dst  = (int) (add->nb[1] / sizeof(float));
+    if (with_red) {
+        // experts [n_embd, n_used, n_tokens] and weights [1, n_used, n_tokens], both contiguous (the reduction matcher)
+        if (red.experts->ne[0] != x->ne[0] || red.experts->ne[2] != x->ne[1] || red.experts->ne[3] != 1 ||
+                red.weights->ne[1] != red.experts->ne[1]) {
+            return 0;
+        }
+        p.experts = (const float *) red.experts->data;
+        p.weights = (const float *) red.weights->data;
+        p.n_used  = (int) red.experts->ne[1];
+    } else {
+        p.moe        = (const float *) add->src[0]->data;
+        p.stride_moe = (int) (add->src[0]->nb[1] / sizeof(float));
+    }
+    if (!ggml_cuda_shexp_fused_q8_0(*cuda_ctx, p)) {
+        return 0;
+    }
+    return span;
+}
+
 // try and fuse nodes and return the number of nodes to skip; -1: node i ran alone, skip nothing
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
         return n;
     }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_shexp(cuda_ctx, cgraph, i)) {
         return n;
     }
 
@@ -2782,6 +2919,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 i += 2;
                 continue;
             }
+        }
+
+        // the fused shared expert reads its inputs while it writes its output
+        if (const int span = ggml_cuda_shexp_span(cgraph, i)) {
+            add_alloc_deps(i, i + span);
+            i += span;
+            continue;
         }
 
         ggml_cuda_moe_weighted_reduction_match match;

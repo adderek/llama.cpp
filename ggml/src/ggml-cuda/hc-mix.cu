@@ -24,25 +24,6 @@ static constexpr int HC_MIX_MAX_NLO = 1024;
 static constexpr int HC_MIX_MAX_COLS = 4;
 static constexpr int HC_MIX_MAX_GROUPS = 1024; // n_embd / 32
 
-// all blocks of the grid must be resident; bar[0] counts arrivals, bar[1] is the generation
-static __device__ __forceinline__ void hc_mix_grid_barrier(unsigned int * bar) {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned int gen = __hip_atomic_load(bar + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-        if (__hip_atomic_fetch_add(bar, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
-            __hip_atomic_store(bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_fetch_add(bar + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {
-            while (__hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == gen) {
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-    }
-    __syncthreads();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-}
-
 // ncols tokens: xq has one q8_1 row of stride_q blocks per token; lo_inject, xn and mixed are contiguous per token
 // optional first part: the residual update before the mix (DSV4_HC_POST, gated, no comb) and the grouped
 // RMS norm of the new residual, writing xn and its q8_1 rows (xq) instead of reading them
@@ -249,17 +230,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
     }
 }
 
-bool ggml_cuda_hc_mix_supported(int n_embd, int hc, int64_t k_di, int64_t nrows_di, int64_t n_lo) {
-    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= HC_MIX_MAX_GROUPS && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
-           n_lo % QK8_1 == 0 && n_lo <= HC_MIX_MAX_NLO && nrows_di == n_lo + hc;
-}
-
-bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * w_di, const ggml_tensor * xn_src1, ggml_tensor * lo_inject, float scale_lo,
-        const ggml_tensor * w_up, const float * xn, int n_embd,
-        ggml_tensor * mixed, block_q8_1 * mixed_q, float scale_mix, const ggml_cuda_hc_post_host * post_h) {
-    cudaStream_t stream = ctx.stream();
-
+bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context & ctx, cudaStream_t stream) {
     if (ctx.hc_mix_barrier == nullptr) {
         // allocated once, outside a capture: captured graphs keep the address
         cudaStreamCaptureStatus capture_status;
@@ -271,6 +242,25 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         const size_t n = 2 + HC_MIX_MAX_GROUPS + HC_MIX_MAX_COLS*HC_MIX_HC*HC_MIX_MAX_GROUPS;
         CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, n*sizeof(unsigned int)));
         CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, n*sizeof(unsigned int), stream));
+    }
+    return true;
+}
+
+bool ggml_cuda_hc_mix_supported(int n_embd, int hc, int64_t k_di, int64_t nrows_di, int64_t n_lo) {
+    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= HC_MIX_MAX_GROUPS && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
+           n_lo % QK8_1 == 0 && n_lo <= HC_MIX_MAX_NLO && nrows_di == n_lo + hc;
+}
+
+bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_di, const ggml_tensor * xn_src1, ggml_tensor * lo_inject, float scale_lo,
+        const ggml_tensor * w_up, const float * xn, int n_embd,
+        ggml_tensor * mixed, block_q8_1 * mixed_q, float scale_mix, const ggml_cuda_hc_post_host * post_h) {
+    cudaStream_t stream = ctx.stream();
+
+    if (!ggml_cuda_hc_mix_barrier_ready(ctx, stream)) {
+        return false;
+    }
+    if (ctx.hc_mix_max_blocks == 0) {
         // the kernel with the most LDS bounds the resident blocks of all
         int per_sm = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS, true>, HC_MIX_NT, 0));
@@ -340,6 +330,10 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
 }
 
 #else
+
+bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context &, cudaStream_t) {
+    return false;
+}
 
 bool ggml_cuda_hc_mix_supported(int, int, int64_t, int64_t, int64_t) {
     return false;
