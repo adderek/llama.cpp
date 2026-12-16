@@ -70,6 +70,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/hc-mix.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1014,6 +1015,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (hc_mix_barrier != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(hc_mix_barrier));
+    }
+    if (fused_timing != nullptr) {
+        ggml_cuda_set_device(device);
+        ggml_cuda_fused_timing_dump(*this);
+        CUDA_CHECK(cudaFree(fused_timing));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {

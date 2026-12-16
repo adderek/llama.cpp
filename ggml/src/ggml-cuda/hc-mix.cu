@@ -49,7 +49,9 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         const char * __restrict__ w_up, const int64_t stride_up, const int n_lo,
         const float * __restrict__ xn, const int n_embd,
         float * __restrict__ mixed, block_q8_1 * __restrict__ mixed_q, const float scale_mix,
-        unsigned int * bar) {
+        unsigned int * bar, unsigned int * ft, const int ft_skip) {
+    // timing slots: 0 start, 1-2 / 3-4 / 5-6 arrival and release of barriers 1/2/3, 8 silu(lo) quantized, 7 end
+    unsigned int * rec = ft_record(ft, 0, ft_skip, ncols, with_post);
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
@@ -78,7 +80,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
                 partial[u] = sq;
             }
         }
-        hc_mix_grid_barrier(bar);
+        hc_mix_grid_barrier(bar, rec ? rec + 1 : nullptr);
         if (u < ncols*upt) {
             const int t  = u / upt;
             const int c  = (u % upt) / (n_embd / QK8_1);
@@ -95,7 +97,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
             post.xn_out[ir] = v;
             quantize_q8_1_warp_store(post.xq_out + t*stride_q, c*n_embd + e, v);
         }
-        hc_mix_grid_barrier(bar);
+        hc_mix_grid_barrier(bar, rec ? rec + 3 : nullptr);
     }
 
     // phase B: lo_inject = s_lo * W_di . xn, one block per row, one Q8_0 block per thread and token
@@ -141,12 +143,13 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         __syncthreads();
     }
 
-    hc_mix_grid_barrier(bar);
+    hc_mix_grid_barrier(bar, rec ? rec + 5 : nullptr);
 
     // phase C: units of 8 embedding columns, 4 units make the 32 columns of one q8_1 block of mixed
     constexpr int ue = 8;
     const int nunits = n_embd / ue;
     if ((int) blockIdx.x >= nunits) {
+        ft_mark(rec, 7);
         return;
     }
 
@@ -159,6 +162,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         }
     }
     __syncthreads();
+    ft_mark(rec, 8);
 
     __shared__ bool last_s;
     unsigned int * group_count = bar + 2;
@@ -228,6 +232,33 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         }
         __syncthreads();
     }
+    ft_mark(rec, 7);
+}
+
+unsigned int * ggml_cuda_fused_timing(ggml_backend_cuda_context & ctx, int & skip) {
+    static const char * path = getenv("GGML_CUDA_FUSED_TIMING");
+    static const int    sk   = getenv("GGML_CUDA_FUSED_TIMING_SKIP") ? atoi(getenv("GGML_CUDA_FUSED_TIMING_SKIP")) : 2000;
+    skip = sk;
+    return path != nullptr ? ctx.fused_timing : nullptr;
+}
+
+void ggml_cuda_fused_timing_dump(ggml_backend_cuda_context & ctx) {
+    const char * path = getenv("GGML_CUDA_FUSED_TIMING");
+    if (path == nullptr || ctx.fused_timing == nullptr) {
+        return;
+    }
+    std::vector<unsigned int> h(FT_WORDS);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h.data(), ctx.fused_timing, FT_WORDS*sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    int rate_khz = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, ctx.device));
+    h[2] = (unsigned int) rate_khz;
+    h[3] = FT_KINDS; h[4] = FT_NREC; h[5] = FT_REC; h[6] = FT_SLOTS;
+    if (FILE * f = fopen(path, "wb")) {
+        fwrite(h.data(), sizeof(unsigned int), h.size(), f);
+        fclose(f);
+        GGML_LOG_INFO("%s: fused kernel timing written to %s (launches %u %u)\n", __func__, path, h[0], h[1]);
+    }
 }
 
 bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context & ctx, cudaStream_t stream) {
@@ -242,6 +273,10 @@ bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context & ctx, cudaStream_
         const size_t n = 2 + HC_MIX_MAX_GROUPS + HC_MIX_MAX_COLS*HC_MIX_HC*HC_MIX_MAX_GROUPS;
         CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, n*sizeof(unsigned int)));
         CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, n*sizeof(unsigned int), stream));
+        if (getenv("GGML_CUDA_FUSED_TIMING") != nullptr) {
+            CUDA_CHECK(cudaMalloc(&ctx.fused_timing, FT_WORDS*sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemsetAsync(ctx.fused_timing, 0, FT_WORDS*sizeof(unsigned int), stream));
+        }
     }
     return true;
 }
@@ -307,6 +342,8 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
     }
     const int stride_q = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
     const int stride_lo = (int) (lo_inject->nb[1] / sizeof(float));
+    int ft_skip = 0;
+    unsigned int * ft = ggml_cuda_fused_timing(ctx, ft_skip);
     auto launch = [&](auto kernel) {
         kernel<<<nblocks, HC_MIX_NT, 0, stream>>>(
             post,
@@ -316,7 +353,7 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
             (const char *) w_up->data, w_up->nb[1], (int) n_lo,
             xn, n_embd,
             (float *) mixed->data, mixed_q, scale_mix,
-            ctx.hc_mix_barrier);
+            ctx.hc_mix_barrier, ft, ft_skip);
     };
     const bool wp = post_h != nullptr;
     switch (ncols) {
@@ -330,6 +367,13 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
 }
 
 #else
+
+unsigned int * ggml_cuda_fused_timing(ggml_backend_cuda_context &, int &) {
+    return nullptr;
+}
+
+void ggml_cuda_fused_timing_dump(ggml_backend_cuda_context &) {
+}
 
 bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context &, cudaStream_t) {
     return false;

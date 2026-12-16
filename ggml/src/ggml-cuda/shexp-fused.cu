@@ -49,7 +49,10 @@ struct shexp_args {
 };
 
 template <int ncols>
-static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_args a, unsigned int * bar) {
+static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_args a, unsigned int * bar,
+        unsigned int * ft, const int ft_skip) {
+    // timing slots: 0 start, 1-2 barrier arrival and release, 3 h quantized, 7 end
+    unsigned int * rec = ft_record(ft, 1, ft_skip, ncols, a.experts != nullptr);
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
@@ -140,10 +143,11 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
         __syncthreads();
     }
 
-    hc_mix_grid_barrier(bar);
+    hc_mix_grid_barrier(bar, rec ? rec + 1 : nullptr);
 
     // phase 2: every block quantizes h (n_ff values a token) for itself, then rows of W_down
     if (gw - warp >= a.n_embd) {
+        ft_mark(rec, 7);
         return;
     }
     __shared__ block_q8_1 hq[ncols][SHX_MAX_FF / QK8_1];
@@ -158,6 +162,7 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
         sgs[tid] = 1.0f / (1.0f + expf(-a.sg[tid]));
     }
     __syncthreads();
+    ft_mark(rec, 3);
 
     const int nb_down = a.n_ff / QK8_0;
     for (int e = gw; e < a.n_embd; e += gwarps) {
@@ -199,6 +204,8 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
             a.dst[t*a.stride_dst + e] = m + d * sgs[t];
         }
     }
+    __syncthreads();
+    ft_mark(rec, 7);
 }
 
 bool ggml_cuda_shexp_supported(int n_embd, int n_ff) {
@@ -256,13 +263,15 @@ bool ggml_cuda_shexp_fused_q8_0(ggml_backend_cuda_context & ctx, const ggml_cuda
     a.dst         = p.dst;
     a.stride_dst  = p.stride_dst;
 
+    int ft_skip = 0;
+    unsigned int * ft = ggml_cuda_fused_timing(ctx, ft_skip);
     const int nwarps  = SHX_NT / WARP_SIZE;
     const int nblocks = std::min(ctx.shexp_max_blocks, std::max(p.n_ff / SHX_ROWS + 1, (p.n_embd + nwarps - 1) / nwarps));
     switch (ncols) {
-        case 1: shexp_fused_q8_0<1><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier); break;
-        case 2: shexp_fused_q8_0<2><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier); break;
-        case 3: shexp_fused_q8_0<3><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier); break;
-        case 4: shexp_fused_q8_0<4><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier); break;
+        case 1: shexp_fused_q8_0<1><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
+        case 2: shexp_fused_q8_0<2><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
+        case 3: shexp_fused_q8_0<3><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
+        case 4: shexp_fused_q8_0<4><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
         default: return false;
     }
     return true;
