@@ -1353,3 +1353,46 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+// fork: Qwen4 indexer key store, FILL(c) CONCAT(x, fill, dim 0) [views] SET_ROWS(f16) in one kernel: row r of the
+// f16 cache at idx[r] gets x[r] then c, converted as k_set_rows does. Bit-identical.
+template <typename idx_t>
+static __global__ void k_concat_fill_set_rows_f16(const float * x, const int64_t sx, const int nx, const int ntot,
+                                                  const float c, const idx_t * idx, half * dst, const int64_t s1) {
+    const int r = blockIdx.x;
+    half * d = dst + idx[r]*s1;
+    for (int i = threadIdx.x; i < ntot; i += blockDim.x) {
+        const float v = i < nx ? x[r*sx + i] : c;
+        d[i] = ggml_cuda_cast<half>(v);
+    }
+}
+
+bool ggml_cuda_op_concat_fill_set_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * fill, const ggml_tensor * concat,
+                                       ggml_tensor * set_rows) {
+    const ggml_tensor * x   = concat->src[0];
+    const ggml_tensor * src = set_rows->src[0];
+    const ggml_tensor * idx = set_rows->src[1];
+    const int64_t n = ggml_nrows(src);
+    if (concat->src[1] != fill || ggml_get_op_params_i32(concat, 0) != 0 || x->type != GGML_TYPE_F32 ||
+            fill->type != GGML_TYPE_F32 || concat->type != GGML_TYPE_F32 || set_rows->type != GGML_TYPE_F16 ||
+            !ggml_is_contiguous(concat) || !ggml_is_contiguous(src) || src->ne[0] != concat->ne[0] ||
+            ggml_nelements(src) != ggml_nelements(concat) || x->nb[0] != sizeof(float) || ggml_nrows(x) != n ||
+            x->ne[2] != 1 || x->ne[3] != 1 || concat->ne[1] != n || set_rows->ne[0] != concat->ne[0] ||
+            set_rows->nb[0] != sizeof(half) || set_rows->ne[2] != 1 || set_rows->ne[3] != 1 ||
+            ggml_nelements(idx) != n || !ggml_is_contiguous(idx) || n > 65535 ||
+            (idx->type != GGML_TYPE_I64 && idx->type != GGML_TYPE_I32)) {
+        return false;
+    }
+    const float c = ggml_get_op_params_f32(fill, 0);
+    const int64_t sx = x->nb[1] / sizeof(float);
+    const int64_t s1 = set_rows->nb[1] / sizeof(half);
+    cudaStream_t stream = ctx.stream();
+    if (idx->type == GGML_TYPE_I64) {
+        k_concat_fill_set_rows_f16<<<n, 256, 0, stream>>>((const float *) x->data, sx, (int) x->ne[0], (int) concat->ne[0], c,
+            (const int64_t *) idx->data, (half *) set_rows->data, s1);
+    } else {
+        k_concat_fill_set_rows_f16<<<n, 256, 0, stream>>>((const float *) x->data, sx, (int) x->ne[0], (int) concat->ne[0], c,
+            (const int32_t *) idx->data, (half *) set_rows->data, s1);
+    }
+    return true;
+}

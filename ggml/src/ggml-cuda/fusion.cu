@@ -14,6 +14,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "getrows.cuh"
+#include "set-rows.cuh"
 #include "internal-ops.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -2035,6 +2036,94 @@ static int ggml_cuda_try_fuse_indexer_pool(ggml_backend_cuda_context * cuda_ctx,
     return j - i;
 }
 
+// fork: Qwen4 attention output gate CONT(view) [views] SIGMOID MUL(attn) in one kernel that also writes the q8_1 rows
+// of the attn_output mat-vec (unary.cu), bit-identical. Returns the nodes to skip, or 0.
+static int ggml_cuda_try_fuse_sigmoid_gate_strided(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_ATTN_GATE_FUSION") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    const ggml_tensor * cont = cgraph->nodes[i];
+    const auto next = [&](int j) {
+        for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
+        return j;
+    };
+    const int js = next(i);
+    if (js >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * sig = cgraph->nodes[js];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != cont) {
+        return 0;
+    }
+    const int jm = next(js);
+    if (jm >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mul = cgraph->nodes[jm];
+    if (mul->op != GGML_OP_MUL || (mul->src[0] != sig && mul->src[1] != sig) || mul->src[0] == mul->src[1]) {
+        return 0;
+    }
+    const int count = jm - i + 1;
+    if (count >= 32) {
+        return 0;
+    }
+    ggml_op ops[32];
+    for (int k = 0; k < count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const ggml_tensor * g = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &jm, 1) || ggml_cuda_tensors_overlap(cont->src[0], mul) ||
+            (ggml_cuda_tensors_overlap(g, mul) && g->data != mul->data)) {
+        return 0;
+    }
+    const ggml_tensor * reader = ggml_cuda_mmvq_reader(cgraph, jm, mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
+    if (!ggml_cuda_op_sigmoid_gate_strided(*cuda_ctx, cont, mul, reader)) {
+        return 0;
+    }
+    return jm - i;
+}
+
+// fork: Qwen4 indexer key store FILL [views] CONCAT [views] SET_ROWS in one kernel (set-rows.cu). Returns the nodes
+// to skip, or 0.
+static int ggml_cuda_try_fuse_concat_fill_set_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_INDEXER_STORE_FUSION") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    const ggml_tensor * fill = cgraph->nodes[i];
+    const auto next = [&](int j) {
+        for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
+        return j;
+    };
+    const int jc = next(i);
+    if (jc >= cgraph->n_nodes || cgraph->nodes[jc]->op != GGML_OP_CONCAT || cgraph->nodes[jc]->src[1] != fill) {
+        return 0;
+    }
+    const ggml_tensor * concat = cgraph->nodes[jc];
+    const int js = next(jc);
+    if (js >= cgraph->n_nodes || cgraph->nodes[js]->op != GGML_OP_SET_ROWS || ggml_cuda_view_root(cgraph->nodes[js]->src[0]) != concat) {
+        return 0;
+    }
+    ggml_tensor * sr = cgraph->nodes[js];
+    const int count = js - i + 1;
+    if (count >= 32) {
+        return 0;
+    }
+    ggml_op ops[32];
+    for (int k = 0; k < count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &js, 1) || ggml_cuda_tensors_overlap(concat->src[0], sr) ||
+            ggml_cuda_tensors_overlap(sr->src[1], sr)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_concat_fill_set_rows(*cuda_ctx, fill, concat, sr)) {
+        return 0;
+    }
+    return js - i;
+}
+
 // fork: up to GGML_CUDA_GET_ROWS_MULTI_MAX f32 GET_ROWS with the same indices, with only views and empty nodes between
 // them, in one launch (Qwen4's GDN pending inputs: three caches gathered by the state index). Returns the nodes to skip.
 static int ggml_cuda_try_fuse_get_rows_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2412,6 +2501,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_CONCAT) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_CONT) {
+        if (int n = ggml_cuda_try_fuse_sigmoid_gate_strided(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_FILL) {
+        if (int n = ggml_cuda_try_fuse_concat_fill_set_rows(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

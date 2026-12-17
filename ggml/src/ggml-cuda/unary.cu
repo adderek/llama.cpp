@@ -1030,3 +1030,54 @@ bool ggml_cuda_op_swiglu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         x, g, (float *) dst->data, y, k, nc, o0, o1);
     return true;
 }
+
+// fork: Qwen4 attention output gate CONT(view of the gate half of Qcur_full) SIGMOID MUL(attn) in one kernel, reading
+// the gate through the view's strides; with y set also the q8_1 rows of the mat-vec that reads the product (element
+// i is q8_1 value i). Same arithmetic as the unary_gated sigmoid kernel and quantize_q8_1: bit-identical.
+template <bool do_q8_1>
+static __global__ void sigmoid_gate_strided_f32(const char * gate, const float * g, float * dst, block_q8_1 * y,
+                                                const int64_t k, const int64_t ne0, const int64_t ne1,
+                                                const int64_t nb0, const int64_t nb1, const int64_t nb2) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return; // k % 32 == 0 with q8_1: whole warps leave
+    }
+    const int64_t i0 = i % ne0;
+    const int64_t i1 = (i / ne0) % ne1;
+    const int64_t i2 = i / (ne0*ne1);
+    const float x = *(const float *) (gate + i0*nb0 + i1*nb1 + i2*nb2);
+    const float v = op_sigmoid(x) * g[i];
+    dst[i] = v;
+    if constexpr (do_q8_1) {
+        quantize_q8_1_warp_store(y, i, v);
+    }
+}
+
+bool ggml_cuda_op_sigmoid_gate_strided(ggml_backend_cuda_context & ctx, const ggml_tensor * cont, const ggml_tensor * mul,
+                                       const ggml_tensor * reader) {
+    const ggml_tensor * view = cont->src[0];
+    const ggml_tensor * sig  = mul->src[0]->op == GGML_OP_UNARY ? mul->src[0] : mul->src[1];
+    const ggml_tensor * g    = sig == mul->src[0] ? mul->src[1] : mul->src[0];
+    if (view->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            view->ne[3] != 1 || !ggml_is_contiguous(g) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(cont) ||
+            ggml_nelements(g) != ggml_nelements(mul) || ggml_nelements(view) != ggml_nelements(mul) ||
+            !ggml_are_same_shape(cont, mul) || !ggml_are_same_shape(g, mul)) {
+        return false;
+    }
+    const int64_t k = ggml_nelements(mul);
+    cudaStream_t stream = ctx.stream();
+    block_q8_1 * y = nullptr;
+    if (reader != nullptr && k % QK8_1 == 0 && reader->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nelements(reader) == k &&
+            ctx.curr_stream_no == 0) {
+        y = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(ctx, reader, stream);
+    }
+    const int64_t nblk = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    if (y) {
+        sigmoid_gate_strided_f32<true><<<nblk, CUDA_GLU_BLOCK_SIZE, 0, stream>>>((const char *) view->data, (const float *) g->data,
+            (float *) mul->data, y, k, view->ne[0], view->ne[1], view->nb[0], view->nb[1], view->nb[2]);
+    } else {
+        sigmoid_gate_strided_f32<false><<<nblk, CUDA_GLU_BLOCK_SIZE, 0, stream>>>((const char *) view->data, (const float *) g->data,
+            (float *) mul->data, nullptr, k, view->ne[0], view->ne[1], view->nb[0], view->nb[1], view->nb[2]);
+    }
+    return true;
+}

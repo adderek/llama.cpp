@@ -152,3 +152,8 @@ __device__ __forceinline__ float ggml_cuda_op_glu_single(ggml_glu_op op, float g
             return up * gate;
     }
 }
+
+// fork: CONT(strided view) SIGMOID MUL(g) as one kernel, sigmoid(view)*g; with reader (src1 of the mat-vec reading
+// the product) also the q8_1 rows. Returns false (nothing launched) when the shapes do not fit.
+bool ggml_cuda_op_sigmoid_gate_strided(ggml_backend_cuda_context & ctx, const ggml_tensor * cont, const ggml_tensor * mul,
+                                       const ggml_tensor * reader);
