@@ -22,6 +22,7 @@ static constexpr int SHX_MAX_COLS = 4;
 static constexpr int SHX_MAX_FF   = 1024;
 static constexpr int SHX_SPLIT    = 4; // warps per row of W_gate/W_up
 static constexpr int SHX_ROWS     = SHX_NT / WARP_SIZE / SHX_SPLIT;
+static constexpr int SHX_GROUP_COUNTERS = 512; // offset of the h group counters among hc-mix's group counters
 
 struct shexp_args {
     const block_q8_1 * xq;      // q8_1 rows of x, stride_q blocks per token
@@ -37,6 +38,7 @@ struct shexp_args {
     int                n_embd;
     int                n_ff;
     float *            h;       // scratch [n_ff, ncols]
+    block_q8_1 *       hq;      // scratch: h as q8_1, n_ff/QK8_1 blocks a token
     float *            sg;      // scratch [ncols]
     // routed part: moe (already summed) or experts [n_embd, n_used, ncols] with weights [n_used, ncols]
     const float *      moe;
@@ -48,7 +50,10 @@ struct shexp_args {
     int                stride_dst;
 };
 
-template <int ncols>
+// serial_h: every block quantizes all of h for itself after the barrier (the previous form, for A/B). Otherwise the
+// last of the units of each group of 32 h rows quantizes that group once into a.hq, and phase 2 reads it: the
+// per-block quantize was redundant work of ~1.3 us (4 columns) plus ~1.1 us of cold instruction fetch (measured).
+template <int ncols, bool serial_h>
 static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_args a, unsigned int * bar,
         unsigned int * ft, const int ft_skip) {
     // timing slots: 0 start, 1-2 barrier arrival and release, 3 h quantized, 7 end
@@ -141,6 +146,29 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
             a.h[t*a.n_ff + unit*SHX_ROWS + rr] = gs / (1.0f + expf(-gs)) * us;
         }
         __syncthreads();
+        if constexpr (!serial_h) {
+            __shared__ bool last_s;
+            unsigned int * group_count = bar + 2 + SHX_GROUP_COUNTERS;
+            const int g = unit*SHX_ROWS / QK8_1;
+            if (tid == 0) {
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                const unsigned int n = __hip_atomic_fetch_add(group_count + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                last_s = n == QK8_1/SHX_ROWS - 1;
+                if (last_s) {
+                    __hip_atomic_store(group_count + g, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (last_s) {
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                if (warp < ncols) {
+                    const int i = g*QK8_1 + lane;
+                    quantize_q8_1_warp_store(a.hq + warp*(a.n_ff/QK8_1), i,
+                        __hip_atomic_load(a.h + warp*a.n_ff + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+                }
+            }
+            __syncthreads();
+        }
     }
 
     hc_mix_grid_barrier(bar, rec ? rec + 1 : nullptr);
@@ -150,14 +178,18 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
         ft_end(ft, rec, 1);
         return;
     }
-    __shared__ block_q8_1 hq[ncols][SHX_MAX_FF / QK8_1];
+    __shared__ block_q8_1 hq_s[serial_h ? ncols : 1][serial_h ? SHX_MAX_FF / QK8_1 : 1];
     __shared__ float      sgs[ncols];
+    if constexpr (serial_h) {
 #pragma unroll
-    for (int t = 0; t < ncols; ++t) {
-        for (int i = tid; i < a.n_ff; i += SHX_NT) {
-            quantize_q8_1_warp_store(hq[t], i, a.h[t*a.n_ff + i]);
+        for (int t = 0; t < ncols; ++t) {
+            for (int i = tid; i < a.n_ff; i += SHX_NT) {
+                quantize_q8_1_warp_store(hq_s[t], i, a.h[t*a.n_ff + i]);
+            }
         }
     }
+    const block_q8_1 * hq    = serial_h ? &hq_s[0][0] : a.hq;
+    const int          hq_ld = serial_h ? SHX_MAX_FF / QK8_1 : a.n_ff / QK8_1;
     if (tid < ncols) {
         sgs[tid] = 1.0f / (1.0f + expf(-a.sg[tid]));
     }
@@ -174,9 +206,10 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
             const float dx = __half2float(xr[kb].d);
 #pragma unroll
             for (int t = 0; t < ncols; ++t) {
-                const int sumi = ggml_cuda_dp4a(v1, get_int_b4(hq[t][kb].qs, 2*part + 1),
-                                 ggml_cuda_dp4a(v0, get_int_b4(hq[t][kb].qs, 2*part + 0), 0));
-                tmp[t] += dx * __low2float(hq[t][kb].ds) * sumi;
+                const block_q8_1 * hb = hq + t*hq_ld + kb;
+                const int sumi = ggml_cuda_dp4a(v1, get_int_b4(hb->qs, 2*part + 1),
+                                 ggml_cuda_dp4a(v0, get_int_b4(hb->qs, 2*part + 0), 0));
+                tmp[t] += dx * __low2float(hb->ds) * sumi;
             }
         }
 #pragma unroll
@@ -221,7 +254,7 @@ bool ggml_cuda_shexp_fused_q8_0(ggml_backend_cuda_context & ctx, const ggml_cuda
     }
     if (ctx.shexp_max_blocks == 0) {
         int per_sm = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, shexp_fused_q8_0<SHX_MAX_COLS>, SHX_NT, 0));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, shexp_fused_q8_0<SHX_MAX_COLS, true>, SHX_NT, 0));
         const int n = per_sm * ggml_cuda_info().devices[ctx.device].nsm;
         ctx.shexp_max_blocks = n > 0 ? n : -1;
     }
@@ -239,6 +272,7 @@ bool ggml_cuda_shexp_fused_q8_0(ggml_backend_cuda_context & ctx, const ggml_cuda
         xq = xq_alloc.get();
     }
     ggml_cuda_pool_alloc<float> scratch(ctx.pool(), (size_t) ncols*(p.n_ff + 1));
+    ggml_cuda_pool_alloc<block_q8_1> hq(ctx.pool(), (size_t) ncols*(p.n_ff / QK8_1));
 
     shexp_args a{};
     a.xq          = (const block_q8_1 *) xq;
@@ -255,6 +289,7 @@ bool ggml_cuda_shexp_fused_q8_0(ggml_backend_cuda_context & ctx, const ggml_cuda
     a.n_ff        = p.n_ff;
     a.h           = scratch.get();
     a.sg          = scratch.get() + (size_t) ncols*p.n_ff;
+    a.hq          = hq.get();
     a.moe         = p.moe;
     a.stride_moe  = p.stride_moe;
     a.experts     = p.experts;
@@ -267,11 +302,15 @@ bool ggml_cuda_shexp_fused_q8_0(ggml_backend_cuda_context & ctx, const ggml_cuda
     unsigned int * ft = ggml_cuda_fused_timing(ctx, ft_skip);
     const int nwarps  = SHX_NT / WARP_SIZE;
     const int nblocks = std::min(ctx.shexp_max_blocks, std::max(p.n_ff / SHX_ROWS + 1, (p.n_embd + nwarps - 1) / nwarps));
+    static const bool serial_h = getenv("GGML_CUDA_SHEXP_SERIAL_H") != nullptr;
+    auto launch = [&](auto kernel) {
+        kernel<<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip);
+    };
     switch (ncols) {
-        case 1: shexp_fused_q8_0<1><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
-        case 2: shexp_fused_q8_0<2><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
-        case 3: shexp_fused_q8_0<3><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
-        case 4: shexp_fused_q8_0<4><<<nblocks, SHX_NT, 0, stream>>>(a, ctx.hc_mix_barrier, ft, ft_skip); break;
+        case 1: serial_h ? launch(shexp_fused_q8_0<1, true>) : launch(shexp_fused_q8_0<1, false>); break;
+        case 2: serial_h ? launch(shexp_fused_q8_0<2, true>) : launch(shexp_fused_q8_0<2, false>); break;
+        case 3: serial_h ? launch(shexp_fused_q8_0<3, true>) : launch(shexp_fused_q8_0<3, false>); break;
+        case 4: serial_h ? launch(shexp_fused_q8_0<4, true>) : launch(shexp_fused_q8_0<4, false>); break;
         default: return false;
     }
     return true;

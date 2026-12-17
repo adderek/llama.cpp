@@ -654,7 +654,8 @@ bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context & ctx, cudaStream_
 }
 
 bool ggml_cuda_hc_mix_supported(int n_embd, int hc, int64_t k_di, int64_t nrows_di, int64_t n_lo) {
-    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= HC_MIX_MAX_GROUPS && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
+    // group counters above HC_MIX_MAX_GROUPS/2 belong to shexp-fused.cu
+    return hc == HC_MIX_HC && n_embd % QK8_1 == 0 && n_embd / QK8_1 <= HC_MIX_MAX_GROUPS/2 && k_di == (int64_t) hc*n_embd && k_di % QK8_0 == 0 &&
            n_lo % QK8_1 == 0 && n_lo <= HC_MIX_MAX_NLO && nrows_di == n_lo + hc;
 }
 
