@@ -23,6 +23,7 @@ static constexpr int HC_MIX_HC      = 4;
 static constexpr int HC_MIX_MAX_NLO = 1024;
 static constexpr int HC_MIX_MAX_COLS = 4;
 static constexpr int HC_MIX_MAX_GROUPS = 1024; // n_embd / 32
+static constexpr int HC_MIX_LO_COUNTERS = 768;  // offset of the lo group counters among the group counters
 
 // ncols tokens: xq has one q8_1 row of stride_q blocks per token; lo_inject, xn and mixed are contiguous per token
 // optional first part: the residual update before the mix (DSV4_HC_POST, gated, no comb) and the grouped
@@ -40,37 +41,9 @@ struct hc_mix_post_args {
     float         eps;
 };
 
-// quantize_q8_1_warp_store for n values a lane (n blocks of 32 of y), with the same arithmetic: the warp reductions
-// of all n are issued together, so their latencies overlap instead of adding up
-template <int n>
-static __device__ __forceinline__ void quantize_q8_1_warp_store_n(block_q8_1 * y, const int (&i)[n], const float (&x)[n]) {
-    float  amax[n];
-    float  d[n];
-    int8_t q[n];
-    int    sum[n];
-#pragma unroll
-    for (int k = 0; k < n; ++k) {
-        amax[k] = warp_reduce_max<QK8_1>(fabsf(x[k]));
-    }
-#pragma unroll
-    for (int k = 0; k < n; ++k) {
-        d[k] = amax[k] / 127.0f;
-        q[k] = amax[k] == 0.0f ? 0 : roundf(x[k] / d[k]);
-    }
-#pragma unroll
-    for (int k = 0; k < n; ++k) {
-        sum[k] = warp_reduce_sum<QK8_1, true>((int) q[k]);
-    }
-#pragma unroll
-    for (int k = 0; k < n; ++k) {
-        y[i[k] / QK8_1].qs[i[k] % QK8_1] = q[k];
-        if (i[k] % QK8_1 == 0) {
-            y[i[k] / QK8_1].ds = make_half2(d[k], d[k] * sum[k]);
-        }
-    }
-}
-
-template <int ncols, bool with_post>
+// serial_silu: every block quantizes silu(lo) for itself after the barrier (the previous form, for A/B). Otherwise
+// the last block of each group of 32 lo rows quantizes silu of that group once into loq_g, and phase C reads it.
+template <int ncols, bool with_post, bool serial_silu>
 static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         const hc_mix_post_args post,
         const char * __restrict__ w_di, const int64_t stride_di, const int nrows_di, const int k_di,
@@ -79,7 +52,8 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         const char * __restrict__ w_up, const int64_t stride_up, const int n_lo,
         const float * __restrict__ xn, const int n_embd,
         float * __restrict__ mixed, block_q8_1 * __restrict__ mixed_q, const float scale_mix,
-        unsigned int * bar, unsigned int * ft, const int ft_skip, const bool serial_silu) {
+        block_q8_1 * __restrict__ loq_g,
+        unsigned int * bar, unsigned int * ft, const int ft_skip) {
     // timing slots: 0 start, 1-2 / 3-4 / 5-6 arrival and release of barriers 1/2/3, 8 silu(lo) quantized, 7 end
     unsigned int * rec = ft_record(ft, 0, ft_skip, ncols, with_post);
     const int tid  = threadIdx.x;
@@ -88,7 +62,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
     constexpr int nwarps = HC_MIX_NT / WARP_SIZE;
 
     __shared__ float      red[ncols][nwarps];
-    __shared__ block_q8_1 loq[ncols][HC_MIX_MAX_NLO / QK8_1];
+    __shared__ block_q8_1 loq[serial_silu ? ncols : 1][serial_silu ? HC_MIX_MAX_NLO / QK8_1 : 1];
     __shared__ float      gate_s[ncols][HC_MIX_HC * 8];
 
     if constexpr (with_post) {
@@ -171,6 +145,32 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
             lo_inject[tid*stride_lo + r] = scale_lo * sum;
         }
         __syncthreads();
+        if constexpr (!serial_silu) {
+            if (r < n_lo) {
+                __shared__ bool last_lo;
+                unsigned int * lo_count = bar + 2 + HC_MIX_LO_COUNTERS;
+                const int g = r / QK8_1;
+                if (tid == 0) {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                    const unsigned int n = __hip_atomic_fetch_add(lo_count + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    last_lo = n == QK8_1 - 1;
+                    if (last_lo) {
+                        __hip_atomic_store(lo_count + g, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+                __syncthreads();
+                if (last_lo) {
+                    // silu(lo) as q8_1, the same arithmetic as the silu q8_1 producer
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                    if (warp < ncols) {
+                        const int i = g*QK8_1 + lane;
+                        const float v = __hip_atomic_load(lo_inject + warp*stride_lo + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        quantize_q8_1_warp_store(loq_g + warp*(n_lo/QK8_1), i, v / (1.0f + expf(-v)));
+                    }
+                }
+                __syncthreads();
+            }
+        }
     }
 
     hc_mix_grid_barrier(bar, rec ? rec + 5 : nullptr);
@@ -183,9 +183,8 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         return;
     }
 
-    // silu(lo) as q8_1, the same arithmetic as the silu q8_1 producer; all columns loaded first, their quantize
-    // batched (one round trip and one reduction latency instead of ncols). serial_silu: the previous loop, for A/B
-    if (serial_silu) {
+    if constexpr (serial_silu) {
+        // silu(lo) as q8_1, the same arithmetic as the silu q8_1 producer
 #pragma unroll
         for (int t = 0; t < ncols; ++t) {
             for (int i = tid; i < n_lo; i += HC_MIX_NT) {
@@ -193,20 +192,6 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
                 quantize_q8_1_warp_store(loq[t], i, v / (1.0f + expf(-v)));
             }
         }
-    } else
-    for (int i = tid; i < n_lo; i += HC_MIX_NT) {
-        float lv[ncols];
-        int   il[ncols];
-#pragma unroll
-        for (int t = 0; t < ncols; ++t) {
-            lv[t] = lo_inject[t*stride_lo + i];
-        }
-#pragma unroll
-        for (int t = 0; t < ncols; ++t) {
-            lv[t] = lv[t] / (1.0f + expf(-lv[t]));
-            il[t] = t*(HC_MIX_MAX_NLO / QK8_1)*QK8_1 + i;
-        }
-        quantize_q8_1_warp_store_n(&loq[0][0], il, lv);
     }
     __syncthreads();
     ft_mark(rec, 8);
@@ -229,9 +214,10 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
                 const float dx = __half2float(bx->d);
 #pragma unroll
                 for (int t = 0; t < ncols; ++t) {
-                    int sumi = ggml_cuda_dp4a(v0, get_int_b4(loq[t][kb].qs, 2*part + 0), 0);
-                    sumi     = ggml_cuda_dp4a(v1, get_int_b4(loq[t][kb].qs, 2*part + 1), sumi);
-                    tmp[t] += dx * __low2float(loq[t][kb].ds) * sumi;
+                    const block_q8_1 * lb = serial_silu ? &loq[t][kb] : loq_g + t*(n_lo/QK8_1) + kb;
+                    int sumi = ggml_cuda_dp4a(v0, get_int_b4(lb->qs, 2*part + 0), 0);
+                    sumi     = ggml_cuda_dp4a(v1, get_int_b4(lb->qs, 2*part + 1), sumi);
+                    tmp[t] += dx * __low2float(lb->ds) * sumi;
                 }
             }
 #pragma unroll
@@ -671,7 +657,7 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
     if (ctx.hc_mix_max_blocks == 0) {
         // the kernel with the most LDS bounds the resident blocks of all
         int per_sm = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS, true>, HC_MIX_NT, 0));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0<HC_MIX_MAX_COLS, true, true>, HC_MIX_NT, 0));
         ctx.hc_mix_max_blocks = per_sm * ggml_cuda_info().devices[ctx.device].nsm;
     }
     if (ctx.hc_mix_max_blocks < 1) {
@@ -758,6 +744,7 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
     }
     const int stride_q = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
     const int stride_lo = (int) (lo_inject->nb[1] / sizeof(float));
+    ggml_cuda_pool_alloc<block_q8_1> loq_alloc(ctx.pool(), (size_t) ncols*(n_lo/QK8_1));
     auto launch = [&](auto kernel) {
         kernel<<<nblocks, HC_MIX_NT, 0, stream>>>(
             post,
@@ -767,16 +754,20 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
             (const char *) w_up->data, w_up->nb[1], (int) n_lo,
             xn, n_embd,
             (float *) mixed->data, mixed_q, scale_mix,
-            ctx.hc_mix_barrier, ft, ft_skip, serial_silu);
+            loq_alloc.get(), ctx.hc_mix_barrier, ft, ft_skip);
     };
     const bool wp = post_h != nullptr;
+#define HC_MIX_LAUNCH(nc) \
+        (serial_silu ? (wp ? launch(hc_mix_q8_0<nc, true, true>)  : launch(hc_mix_q8_0<nc, false, true>)) \
+                     : (wp ? launch(hc_mix_q8_0<nc, true, false>) : launch(hc_mix_q8_0<nc, false, false>)))
     switch (ncols) {
-        case 1: wp ? launch(hc_mix_q8_0<1, true>) : launch(hc_mix_q8_0<1, false>); break;
-        case 2: wp ? launch(hc_mix_q8_0<2, true>) : launch(hc_mix_q8_0<2, false>); break;
-        case 3: wp ? launch(hc_mix_q8_0<3, true>) : launch(hc_mix_q8_0<3, false>); break;
-        case 4: wp ? launch(hc_mix_q8_0<4, true>) : launch(hc_mix_q8_0<4, false>); break;
+        case 1: HC_MIX_LAUNCH(1); break;
+        case 2: HC_MIX_LAUNCH(2); break;
+        case 3: HC_MIX_LAUNCH(3); break;
+        case 4: HC_MIX_LAUNCH(4); break;
         default: return false;
     }
+#undef HC_MIX_LAUNCH
     return true;
 }
 

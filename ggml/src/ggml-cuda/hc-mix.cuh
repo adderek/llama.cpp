@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "quantize.cuh"
 
 #if defined(GGML_USE_HIP)
 // grid-wide barrier of the fused kernels (hc-mix.cu, shexp-fused.cu): all blocks of the grid must be resident;
@@ -28,6 +29,51 @@ static __device__ __forceinline__ void hc_mix_grid_barrier(unsigned int * bar, u
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+// max over the 32 lanes with DPP and one swizzle, as warp_reduce_sum does: warp_reduce_max goes through
+// __shfl_xor (ds_bpermute, 5 a value through the LDS crossbar), which made the batched quantize of 8 values take
+// ~3 us with ~22 waves per CU doing it (measured). max is exact, so the result is the same.
+static __device__ __forceinline__ float hc_warp_reduce_max32(float x) {
+#if defined(GGML_USE_HIP) && WARP_SIZE == 32
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x));
+    x = fmaxf(x, ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x));
+    return fmaxf(x, ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x));
+#else
+    return warp_reduce_max<32>(x);
+#endif
+}
+
+// quantize_q8_1_warp_store for n values a lane (n blocks of 32 of y), with the same arithmetic: the warp reductions
+// of all n are issued together, so their latencies overlap instead of adding up
+template <int n>
+static __device__ __forceinline__ void quantize_q8_1_warp_store_n(block_q8_1 * y, const int (&i)[n], const float (&x)[n]) {
+    float  amax[n];
+    float  d[n];
+    int8_t q[n];
+    int    sum[n];
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        amax[k] = hc_warp_reduce_max32(fabsf(x[k]));
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        d[k] = amax[k] / 127.0f;
+        q[k] = amax[k] == 0.0f ? 0 : roundf(x[k] / d[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        sum[k] = warp_reduce_sum<QK8_1, true>((int) q[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        y[i[k] / QK8_1].qs[i[k] % QK8_1] = q[k];
+        if (i[k] % QK8_1 == 0) {
+            y[i[k] / QK8_1].ds = make_half2(d[k], d[k] * sum[k]);
+        }
+    }
 }
 
 // Block barriers for waves that keep weight loads in flight. Vector loads complete in issue order (vmcnt), and in
