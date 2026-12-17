@@ -31,3 +31,9 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
 void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
+
+// fork: rms_norm(x)*w * sigmoid(z), rows of 128 (the GDN output gate); with reader set (the src1 of the mat-vec that
+// reads dst) also writes the q8_1 rows into the MMVQ src1 cache. Returns false (nothing launched) for other shapes.
+bool ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
+                                            const ggml_tensor * w, const ggml_tensor * z, ggml_tensor * dst,
+                                            const ggml_tensor * reader);

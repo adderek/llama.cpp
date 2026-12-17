@@ -1323,3 +1323,117 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+// fork: GDN output gate, rms_norm(x)*w * sigmoid(z) for rows of 128 values, in one kernel. Optionally also writes
+// the result as q8_1 rows for the mat-vec that reads it (MMVQ src1 cache). The arithmetic is the vec path of
+// rms_norm_f32<float, 32, 1, true, true> (RMS_NORM+MUL), then op_sigmoid as the unary kernel, the product as
+// k_bin_bcast, and the q8_1 blocks as quantize_q8_1: f32 output and q8_1 blocks are bit-identical to the four
+// kernels. One 32-lane block per row, a lane holds 4 values, a q8_1 block is 8 lanes.
+static __device__ __forceinline__ float gdn_gate_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+template <bool do_q8_1>
+static __global__ void rms_norm_mul_sigmoid_gate_f32(
+        const float * x, const float * w, const float * z, float * dst, block_q8_1 * y,
+        const int nrows1, const int nrows2,
+        const int64_t sx1, const int64_t sx2, const int64_t sx3,
+        const int64_t sz1, const int64_t sz2, const int64_t sz3,
+        const int q8_row_blocks, const int dst_row_len, const float eps) {
+    constexpr int ncols = 128;
+    const int row  = blockIdx.x; // flat over ne1, ne2, ne3
+    const int lane = threadIdx.x;
+    const int i1   = row % nrows1;
+    const int i2   = (row / nrows1) % nrows2;
+    const int i3   = row / (nrows1*nrows2);
+
+    const float4 xs = ((const float4 *) (x + i3*sx3 + i2*sx2 + i1*sx1))[lane];
+    float tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    tmp = warp_reduce_sum(tmp);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    const float4 m  = ((const float4 *) w)[lane];
+    const float4 zg = ((const float4 *) (z + i3*sz3 + i2*sz2 + i1*sz1))[lane];
+
+    float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+    r.x = r.x * gdn_gate_sigmoid(zg.x);
+    r.y = r.y * gdn_gate_sigmoid(zg.y);
+    r.z = r.z * gdn_gate_sigmoid(zg.z);
+    r.w = r.w * gdn_gate_sigmoid(zg.w);
+
+    const int64_t i_cont = (int64_t) row*ncols + 4*lane;
+    *(float4 *) (dst + i_cont) = r;
+
+    if constexpr (do_q8_1) {
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = warp_reduce_max<8>(amax);
+
+        const float d = amax / 127.0f;
+        const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d);
+        const int8_t q1 = amax == 0.0f ? 0 : roundf(r.y / d);
+        const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d);
+        const int8_t q3 = amax == 0.0f ? 0 : roundf(r.w / d);
+
+        const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+        // the reader's row of dst_row_len values starts a new q8_1 row of q8_row_blocks blocks
+        const int64_t rr = i_cont / dst_row_len;
+        const int64_t cc = i_cont % dst_row_len;
+        block_q8_1 * b = y + rr*q8_row_blocks + cc/QK8_1;
+        char4 qv;
+        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+        ((char4 *) b->qs)[lane % 8] = qv;
+        if (lane % 8 == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
+    }
+}
+
+bool ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
+                                            const ggml_tensor * w, const ggml_tensor * z, ggml_tensor * dst,
+                                            const ggml_tensor * reader) {
+    const ggml_tensor * x = rms_norm->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    for (const ggml_tensor * t : { x, w, z, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[0] != 128) {
+            return false;
+        }
+    }
+    if (!ggml_is_contiguous(dst) || !ggml_are_same_shape(x, dst) || !ggml_are_same_shape(z, dst) ||
+            ggml_nelements(w) != 128 || !ggml_is_contiguous(w) ||
+            !ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(z, 16) || !ggml_cuda_is_aligned(w, 16) ||
+            !ggml_cuda_is_aligned(dst, 16) || x->nb[1] % 16 || x->nb[2] % 16 || x->nb[3] % 16 ||
+            z->nb[1] % 16 || z->nb[2] % 16 || z->nb[3] % 16) {
+        return false;
+    }
+    const int64_t nrows = ggml_nrows(dst);
+    cudaStream_t stream = ctx.stream();
+
+    block_q8_1 * y = nullptr;
+    int64_t row_len = 0;
+    if (reader != nullptr && reader->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nelements(reader) == ggml_nelements(dst) &&
+            ctx.curr_stream_no == 0) {
+        row_len = reader->ne[0];
+        y = (block_q8_1 *) ggml_cuda_mmvq_src1_cache_reserve(ctx, reader, stream);
+    }
+
+    const float * xd = (const float *) x->data;
+    const float * zd = (const float *) z->data;
+    const int64_t f = sizeof(float);
+    if (y) {
+        rms_norm_mul_sigmoid_gate_f32<true><<<nrows, 32, 0, stream>>>(xd, (const float *) w->data, zd, (float *) dst->data, y,
+            dst->ne[1], dst->ne[2], x->nb[1]/f, x->nb[2]/f, x->nb[3]/f, z->nb[1]/f, z->nb[2]/f, z->nb[3]/f,
+            row_len/QK8_1, row_len, eps);
+    } else {
+        rms_norm_mul_sigmoid_gate_f32<false><<<nrows, 32, 0, stream>>>(xd, (const float *) w->data, zd, (float *) dst->data, nullptr,
+            dst->ne[1], dst->ne[2], x->nb[1]/f, x->nb[2]/f, x->nb[3]/f, z->nb[1]/f, z->nb[2]/f, z->nb[3]/f,
+            1, 128, eps);
+    }
+    return true;
+}

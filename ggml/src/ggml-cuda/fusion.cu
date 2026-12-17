@@ -1931,8 +1931,11 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 // producing `t` should write the q8_1 copy as well. A wrong guess costs one extra write of a
 // q8_1 row, never correctness: MMVQ checks the cache key itself.
 // The src1 (as the mat-vec sees it) of the first such mat-vec, or nullptr.
-static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc) {
-    if (!ggml_cuda_mmvq_src1_cache_enabled() || t->ne[1]*t->ne[2]*t->ne[3] > MMVQ_MAX_BATCH_SIZE) {
+// reader_batch: check the batch on the reader's src1 instead of on t (a reshape can give t more rows than the
+// mat-vec has columns; for producers that write the reader's layout themselves)
+static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc,
+                                                 bool reader_batch = false) {
+    if (!ggml_cuda_mmvq_src1_cache_enabled() || (!reader_batch && t->ne[1]*t->ne[2]*t->ne[3] > MMVQ_MAX_BATCH_SIZE)) {
         return nullptr;
     }
     const int i_end = std::min(cgraph->n_nodes, i_producer + 16);
@@ -1945,7 +1948,8 @@ static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int
         while (src1->op == GGML_OP_RESHAPE && src1->src[0] != nullptr && src1->src[0]->op != GGML_OP_NONE && src1 != t) {
             src1 = src1->src[0];
         }
-        if (src1 == t && ggml_is_quantized(n->src[0]->type) && !ggml_cuda_is_tq_weight_type(n->src[0]->type) &&
+        if (src1 == t && n->src[1]->ne[1]*n->src[1]->ne[2]*n->src[1]->ne[3] <= MMVQ_MAX_BATCH_SIZE &&
+            ggml_is_quantized(n->src[0]->type) && !ggml_cuda_is_tq_weight_type(n->src[0]->type) &&
             ggml_cuda_should_use_mmvq(n->src[0]->type, cc, n->src[1]->ne[1])) {
             return n->src[1];
         }
@@ -1955,6 +1959,50 @@ static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int
 
 static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer, const ggml_tensor * t, int cc) {
     return ggml_cuda_mmvq_reader(cgraph, i_producer, t, cc) != nullptr;
+}
+
+// fork: the GDN output gate RMS_NORM MUL(w) [views] SIGMOID(z) MUL in one kernel (rows of 128), which also writes the
+// q8_1 rows of the ssm_out mat-vec that reads it. Bit-identical to the four kernels. Returns the nodes to skip, or 0.
+static int ggml_cuda_try_fuse_gdn_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_GDN_GATE_FUSION") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    const ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    int idxs[4];
+    int j = i;
+    for (int k = 0; k < 4; ++k, ++j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+            return 0;
+        }
+        idxs[k] = j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &idxs[3], 1)) {
+        return 0;
+    }
+    const ggml_tensor * norm = cgraph->nodes[idxs[0]];
+    const ggml_tensor * mulw = cgraph->nodes[idxs[1]];
+    const ggml_tensor * sig  = cgraph->nodes[idxs[2]];
+    ggml_tensor *       dst  = cgraph->nodes[idxs[3]];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mulw->src[0] != norm || dst->src[0] != mulw || dst->src[1] != sig) {
+        return 0;
+    }
+    const ggml_tensor * w = mulw->src[1];
+    const ggml_tensor * z = sig->src[0];
+    // dst may be x's buffer (x dies at the norm): each lane reads its 4 values of x before it writes them
+    const ggml_tensor * x = norm->src[0];
+    const bool x_in_place = x->data == dst->data && ggml_is_contiguous(x) && ggml_are_same_shape(x, dst);
+    if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || ggml_cuda_tensors_overlap(z, dst) || ggml_cuda_tensors_overlap(w, dst)) {
+        return 0;
+    }
+    const ggml_tensor * reader = ggml_cuda_mmvq_reader(cgraph, idxs[3], dst, ggml_cuda_info().devices[cuda_ctx->device].cc, true);
+    if (!ggml_cuda_op_rms_norm_mul_sigmoid_gate(*cuda_ctx, norm, w, z, dst, reader)) {
+        return 0;
+    }
+    return idxs[3] - i;
 }
 
 // fork: qwen4exp's hyper-connection mix for 1-4 tokens, MUL_MAT(W_di) SCALE VIEW SILU MUL_MAT(W_up) RESHAPE
@@ -2251,6 +2299,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_gdn_gate(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
