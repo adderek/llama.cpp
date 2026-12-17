@@ -507,8 +507,10 @@ static __global__ void __launch_bounds__(HC_MIX_PF_NT) hc_mix_q8_0_pf(
             }
             __syncthreads();
             if (ctl) {
+                // x is in registers here: the count also tells that this block has read x
                 __hip_atomic_fetch_add(loaded_a, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             }
+            float v[n_embd / HC_MIX_NT];
             if (cw) {
                 float sq = 0.0f;
                 for (int k = lane; k < n_embd / QK8_1; k += WARP_SIZE) {
@@ -516,16 +518,26 @@ static __global__ void __launch_bounds__(HC_MIX_PF_NT) hc_mix_q8_0_pf(
                 }
                 sq = warp_reduce_sum(sq);
                 const float scale = rsqrtf(sq / n_embd + post.eps);
-                float v[n_embd / HC_MIX_NT];
                 int   iq[n_embd / HC_MIX_NT];
 #pragma unroll
                 for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
-                    const int e  = k*HC_MIX_NT + tid;
                     v[k]  = scale * r[k] * wn[k];
-                    iq[k] = c*n_embd + e;
-                    post.xn_out[(t*HC_MIX_HC + c)*n_embd + e] = v[k];
+                    iq[k] = c*n_embd + k*HC_MIX_NT + tid;
                 }
                 quantize_q8_1_warp_store_n(post.xq_out + t*stride_q, iq, v);
+            }
+            if (ctl) {
+                // xn_out may share memory with x: write it only after all A blocks have read x
+                while (__hip_atomic_load(loaded_a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) n_a) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            __syncthreads();
+            if (cw) {
+#pragma unroll
+                for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
+                    post.xn_out[(t*HC_MIX_HC + c)*n_embd + k*HC_MIX_NT + tid] = v[k];
+                }
             }
             __syncthreads();
             if (ctl) {
