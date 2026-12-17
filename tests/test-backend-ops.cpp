@@ -18133,6 +18133,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // Qwen4 decode / MTP verify attention: D 256, 2 KV heads, GQA 8, 1-4 query columns, short and long KV
+    for (int kv : { 256, 1024, 4096, 8192 }) {
+        for (int nb : { 1, 2, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+
 
     return test_cases;
 }

@@ -727,6 +727,15 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+// fork: MTP verify attention on RDNA3 (D 256, GQA ratio a multiple of 4, 3-4 query columns). The WMMA kernel
+// gets only ntiles_KV x 2 blocks there (8 at 256 KV) and the tile kernel with 8 Q heads per block as few; the tile
+// kernel with 4 Q heads per block doubles the blocks and halves the columns each block carries.
+// GGML_CUDA_FA_NO_VERIFY_TILE=1 restores the old choice (WMMA).
+static bool ggml_cuda_fattn_verify_tile(const int cc, const int64_t DKQ, const int64_t DV, const int64_t n_q, const int gqa_ratio) {
+    static const bool off = getenv("GGML_CUDA_FA_NO_VERIFY_TILE") != nullptr;
+    return !off && GGML_CUDA_CC_IS_RDNA3(cc) && DKQ == 256 && DV == 256 && gqa_ratio % 4 == 0 && n_q >= 3 && n_q <= 4;
+}
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(

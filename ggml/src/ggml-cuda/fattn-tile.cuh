@@ -1464,7 +1464,8 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     }
 
     if constexpr (DKQ <= 512 && DKQ != 320 && DKQ != 192) {
-        if (use_gqa_opt && gqa_ratio % 8 == 0) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (use_gqa_opt && gqa_ratio % 8 == 0 && !ggml_cuda_fattn_verify_tile(cc, DKQ, DV, Q->ne[1], gqa_ratio)) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, type_K, type_V, false, false>(ctx, dst);
             return;
         }
