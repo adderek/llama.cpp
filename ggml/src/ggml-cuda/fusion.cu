@@ -1941,7 +1941,12 @@ static const ggml_tensor * ggml_cuda_mmvq_reader(const ggml_cgraph * cgraph, int
     if (!ggml_cuda_mmvq_src1_cache_enabled() || (!reader_batch && t->ne[1]*t->ne[2]*t->ne[3] > MMVQ_MAX_BATCH_SIZE)) {
         return nullptr;
     }
-    const int i_end = std::min(cgraph->n_nodes, i_producer + 16);
+    // 48: Qwen4 attention layers run the indexer (~40 nodes) between the mix and the first q8_0 projection
+    static const int window = [] {
+        const char * env = getenv("GGML_CUDA_MMVQ_READER_WINDOW");
+        return env ? atoi(env) : 48;
+    }();
+    const int i_end = std::min(cgraph->n_nodes, i_producer + window);
     for (int j = i_producer + 1; j < i_end; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) {
