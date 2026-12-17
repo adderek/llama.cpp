@@ -186,6 +186,37 @@ static bool ggml_cuda_fusion_disabled() {
     return disabled;
 }
 
+// fork: GGML_CUDA_NODE_MARKERS=1 wraps every evaluated graph node in a roctx range named "g<graph>:<node>" (rocprofv3
+// --marker-trace --kernel-rename then names each launch after its node) and prints "NODEMARK g i op name ne skip" to
+// stderr, so the launches of a profiled pass can be attributed to graph nodes. Use with GGML_CUDA_DISABLE_GRAPHS=1.
+#if defined(GGML_USE_HIP) && defined(__linux__)
+#include <dlfcn.h>
+struct ggml_cuda_node_markers {
+    int  (*push)(const char *) = nullptr;
+    int  (*pop)()              = nullptr;
+    int  gen                   = 0;
+    ggml_cuda_node_markers() {
+        if (!ggml_cuda_env_flag("GGML_CUDA_NODE_MARKERS")) {
+            return;
+        }
+        void * h = dlopen("librocprofiler-sdk-roctx.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (h) {
+            push = (int (*)(const char *)) dlsym(h, "roctxRangePushA");
+            pop  = (int (*)()) dlsym(h, "roctxRangePop");
+        }
+        if (!push || !pop) {
+            push = nullptr;
+            pop  = nullptr;
+            GGML_LOG_WARN("GGML_CUDA_NODE_MARKERS: roctx not found\n");
+        }
+    }
+};
+static ggml_cuda_node_markers & ggml_cuda_markers() {
+    static ggml_cuda_node_markers m;
+    return m;
+}
+#endif
+
 static bool ggml_cuda_p2p_enabled() {
     static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
     return enabled;
@@ -2880,9 +2911,34 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+                struct marker_scope {
+                    bool on;
+                    ~marker_scope() { if (on) { ggml_cuda_markers().pop(); } }
+                } mscope { ggml_cuda_markers().push != nullptr };
+                if (mscope.on) {
+                    char mname[32];
+                    snprintf(mname, sizeof(mname), "g%d:%d", ggml_cuda_markers().gen, i);
+                    ggml_cuda_markers().push(mname);
+                }
+#endif
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+#if defined(GGML_USE_HIP) && defined(__linux__)
+                if (mscope.on) {
+                    std::string srcs;
+                    for (int j = 0; j < 3 && node->src[j]; ++j) {
+                        const ggml_tensor * sj = node->src[j];
+                        srcs += std::string(" |src") + std::to_string(j) + "=" + sj->name + ":" + ggml_type_name(sj->type) + ":" +
+                                std::to_string(sj->ne[0]) + "," + std::to_string(sj->ne[1]) + "," + std::to_string(sj->ne[2]) +
+                                (ggml_is_contiguous(sj) ? "" : ":nc");
+                    }
+                    fprintf(stderr, "NODEMARK %d %d %s %s %ld,%ld,%ld,%ld %d%s\n", ggml_cuda_markers().gen, i, ggml_op_desc(node),
+                            node->name, (long) node->ne[0], (long) node->ne[1], (long) node->ne[2], (long) node->ne[3], nodes_to_skip,
+                            srcs.c_str());
+                }
+#endif
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -2932,6 +2988,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+#if defined(GGML_USE_HIP) && defined(__linux__)
+            ggml_cuda_markers().gen++;
+#endif
         }
 
 #ifdef USE_CUDA_GRAPH
