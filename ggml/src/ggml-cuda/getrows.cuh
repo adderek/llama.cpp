@@ -2,6 +2,7 @@
 
 #define CUDA_GET_ROWS_BLOCK_SIZE 256
 #define CUDA_GET_ROWS_BACK_BLOCK_SIZE 256
+#define GGML_CUDA_GET_ROWS_MULTI_MAX 4
 
 void get_rows_cuda(
         const void * src0_d, ggml_type src0_type, const int32_t * src1_d, void * dst_d, ggml_type dst_type,
@@ -13,3 +14,7 @@ void get_rows_cuda(
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// fork: n (2..GGML_CUDA_GET_ROWS_MULTI_MAX) f32 GET_ROWS nodes with the same 1-D i32 indices, 2-D sources, in one
+// launch. Returns false (nothing launched) if a node does not fit.
+bool ggml_cuda_get_rows_multi_f32(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n);

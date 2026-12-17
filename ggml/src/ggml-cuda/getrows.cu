@@ -490,3 +490,63 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
 }
+
+// fork: several f32 GET_ROWS with the same row indices in one launch (Qwen4's GDN pending inputs: k, v and the gates
+// are gathered from three caches by the same state index). Plain copies, so the result is bit-identical.
+struct get_rows_multi_args {
+    const float * src[GGML_CUDA_GET_ROWS_MULTI_MAX];
+    float *       dst[GGML_CUDA_GET_ROWS_MULTI_MAX];
+    int64_t       ne0[GGML_CUDA_GET_ROWS_MULTI_MAX];   // values per row, multiple of 4
+    int64_t       s01[GGML_CUDA_GET_ROWS_MULTI_MAX];   // src row stride, floats, multiple of 4
+    int           blk0[GGML_CUDA_GET_ROWS_MULTI_MAX + 1]; // first block of each tensor
+    int           n;
+};
+
+static __global__ void k_get_rows_multi_f32(const get_rows_multi_args a, const int32_t * idx) {
+    int t = 0;
+    while (t + 1 < a.n && (int) blockIdx.x >= a.blk0[t + 1]) {
+        ++t;
+    }
+    const int64_t i4 = (int64_t) (blockIdx.x - a.blk0[t])*blockDim.x + threadIdx.x; // float4 index in the row
+    if (4*i4 >= a.ne0[t]) {
+        return;
+    }
+    const int r = blockIdx.y;
+    const float4 * s = (const float4 *) (a.src[t] + idx[r]*a.s01[t]);
+    float4 *       d = (float4 *) (a.dst[t] + r*a.ne0[t]);
+    d[i4] = s[i4];
+}
+
+bool ggml_cuda_get_rows_multi_f32(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
+    if (n < 2 || n > GGML_CUDA_GET_ROWS_MULTI_MAX) {
+        return false;
+    }
+    const ggml_tensor * idx = dsts[0]->src[1];
+    get_rows_multi_args a = {};
+    a.n = n;
+    int nblk = 0;
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * d = dsts[k];
+        const ggml_tensor * s = d->src[0];
+        const ggml_tensor * ik = d->src[1];
+        if (d->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || ik->type != GGML_TYPE_I32 || !ggml_is_contiguous(d) ||
+                ik->data != idx->data || ik->ne[0] != idx->ne[0] || !ggml_is_contiguous(ik) || ggml_nrows(ik) != 1 ||
+                s->ne[2] != 1 || s->ne[3] != 1 || s->nb[0] != sizeof(float) || d->ne[0] != s->ne[0] || d->ne[1] != ik->ne[0] ||
+                ggml_nrows(d) != d->ne[1] || d->ne[0] % 4 != 0 || s->nb[1] % 16 != 0 ||
+                !ggml_cuda_is_aligned(s, 16) || !ggml_cuda_is_aligned(d, 16)) {
+            return false;
+        }
+        a.src[k]  = (const float *) s->data;
+        a.dst[k]  = (float *) d->data;
+        a.ne0[k]  = d->ne[0];
+        a.s01[k]  = s->nb[1] / sizeof(float);
+        a.blk0[k] = nblk;
+        nblk += (int) ((d->ne[0]/4 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE);
+    }
+    a.blk0[n] = nblk;
+    if (idx->ne[0] > 65535) {
+        return false;
+    }
+    k_get_rows_multi_f32<<<dim3(nblk, idx->ne[0]), CUDA_GET_ROWS_BLOCK_SIZE, 0, ctx.stream()>>>(a, (const int32_t *) idx->data);
+    return true;
+}

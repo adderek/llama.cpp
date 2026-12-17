@@ -13,6 +13,8 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "getrows.cuh"
+#include "internal-ops.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -1961,6 +1963,117 @@ static bool ggml_cuda_mmvq_will_read(const ggml_cgraph * cgraph, int i_producer,
     return ggml_cuda_mmvq_reader(cgraph, i_producer, t, cc) != nullptr;
 }
 
+// fork: Qwen4 indexer key pooling GET_ROWS(f16 cache) [views] CONT(slice 0) ADD(slice k).. SCALE RMS_NORM MUL(w) in one
+// kernel (norm.cu), bit-identical. The slices are views of the gathered rows, member k at offset k*row. Returns the
+// nodes to skip, or 0.
+static int ggml_cuda_try_fuse_indexer_pool(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_INDEXER_POOL_FUSION") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    const ggml_tensor * g = cgraph->nodes[i];
+    if (g->src[0]->type != GGML_TYPE_F16 || g->type != GGML_TYPE_F32 || g->ne[0] != 128) {
+        return 0;
+    }
+    const auto next = [&](int j) {
+        for (++j; j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]); ++j) {}
+        return j;
+    };
+    // slice k of the gathered rows: a view of g at member k
+    const size_t row = g->nb[1];
+    const auto is_slice = [&](const ggml_tensor * v, int k) {
+        return v->view_src == g && v->view_offs == (size_t) k*row && v->ne[0] == g->ne[0] && v->nb[1] % row == 0;
+    };
+    int j = next(i);
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONT || !is_slice(cgraph->nodes[j]->src[0], 0)) {
+        return 0;
+    }
+    const ggml_tensor * prev = cgraph->nodes[j];
+    const int64_t n_out = prev->ne[1];
+    const size_t  pstride = prev->src[0]->nb[1];
+    int kpool = 1;
+    for (j = next(j); j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_ADD; j = next(j)) {
+        const ggml_tensor * a = cgraph->nodes[j];
+        if (a->src[0] != prev || !is_slice(a->src[1], kpool) || a->src[1]->nb[1] != pstride) {
+            return 0;
+        }
+        prev = a;
+        ++kpool;
+    }
+    if (j >= cgraph->n_nodes || kpool < 2 || pstride != (size_t) kpool*row || g->ne[1] != kpool*n_out) {
+        return 0;
+    }
+    const ggml_tensor * sc = cgraph->nodes[j];
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != prev) {
+        return 0;
+    }
+    j = next(j);
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RMS_NORM || cgraph->nodes[j]->src[0] != sc) {
+        return 0;
+    }
+    const ggml_tensor * norm = cgraph->nodes[j];
+    j = next(j);
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL || cgraph->nodes[j]->src[0] != norm) {
+        return 0;
+    }
+    ggml_tensor * dst = cgraph->nodes[j];
+    const int count = j - i + 1;
+    if (count >= 32) {
+        return 0;
+    }
+    ggml_op ops[32];
+    for (int k = 0; k < count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &j, 1) || ggml_cuda_tensors_overlap(g->src[0], dst) ||
+            ggml_cuda_tensors_overlap(g->src[1], dst) || ggml_cuda_tensors_overlap(dst->src[1], dst)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_indexer_pool_norm(*cuda_ctx, g, kpool, sc, norm, dst->src[1], dst)) {
+        return 0;
+    }
+    return j - i;
+}
+
+// fork: up to GGML_CUDA_GET_ROWS_MULTI_MAX f32 GET_ROWS with the same indices, with only views and empty nodes between
+// them, in one launch (Qwen4's GDN pending inputs: three caches gathered by the state index). Returns the nodes to skip.
+static int ggml_cuda_try_fuse_get_rows_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_GET_ROWS_MULTI") != nullptr;
+    if (disabled || cuda_ctx->curr_stream_no != 0) {
+        return 0;
+    }
+    ggml_tensor * first = cgraph->nodes[i];
+    ggml_tensor * dsts[GGML_CUDA_GET_ROWS_MULTI_MAX] = { first };
+    int n    = 1;
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && n < GGML_CUDA_GET_ROWS_MULTI_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if (t->op != GGML_OP_GET_ROWS || t->src[1] != first->src[1] || ggml_cuda_internal_async_reads(*cuda_ctx, t)) {
+            break;
+        }
+        dsts[n++] = t;
+        last = j;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    // the gathers are independent: no source may be written by another member of the group
+    for (int k = 0; k < n; ++k) {
+        for (int m = 0; m < n; ++m) {
+            if (ggml_cuda_tensors_overlap(dsts[k]->src[0], dsts[m]) || ggml_cuda_tensors_overlap(dsts[k]->src[1], dsts[m])) {
+                return 0;
+            }
+        }
+    }
+    if (!ggml_cuda_get_rows_multi_f32(*cuda_ctx, dsts, n)) {
+        return 0;
+    }
+    return last - i;
+}
+
 // fork: the GDN output gate RMS_NORM MUL(w) [views] SIGMOID(z) MUL in one kernel (rows of 128), which also writes the
 // q8_1 rows of the ssm_out mat-vec that reads it. Bit-identical to the four kernels. Returns the nodes to skip, or 0.
 static int ggml_cuda_try_fuse_gdn_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2287,6 +2400,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_indexer_pool(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_get_rows_multi(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

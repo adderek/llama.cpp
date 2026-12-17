@@ -1437,3 +1437,68 @@ bool ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     }
     return true;
 }
+
+// fork: Qwen4 indexer key pooling, GET_ROWS(f16 cache rows) CONT(slice 0) ADD(slice 1..kpool-1) SCALE RMS_NORM MUL(w)
+// for rows of 128, in one kernel: the f16 -> f32 gather, the slice sums in the same order, scale*x + bias as
+// scale_f32, then the vec path of rms_norm_f32<float, 32, 1, true, true>. Bit-identical to the 7 kernels.
+// One 32-lane block per pooled row; idx holds kpool member rows per pooled row.
+static __global__ void indexer_pool_norm_f32(
+        const half * cache, const int64_t s_row, const int32_t * idx, const int kpool,
+        const float scale_in, const float bias_in, const float * w, float * dst, const float eps) {
+    constexpr int ncols = 128;
+    const int r    = blockIdx.x;
+    const int lane = threadIdx.x;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int m = 0; m < kpool; ++m) {
+        const half * src = cache + idx[r*kpool + m]*s_row + 4*lane;
+        const float4 v = make_float4(ggml_cuda_cast<float>(src[0]), ggml_cuda_cast<float>(src[1]),
+                                     ggml_cuda_cast<float>(src[2]), ggml_cuda_cast<float>(src[3]));
+        if (m == 0) {
+            acc = v;
+        } else {
+            acc.x = acc.x + v.x;
+            acc.y = acc.y + v.y;
+            acc.z = acc.z + v.z;
+            acc.w = acc.w + v.w;
+        }
+    }
+    const float4 xs = make_float4(scale_in * acc.x + bias_in, scale_in * acc.y + bias_in,
+                                  scale_in * acc.z + bias_in, scale_in * acc.w + bias_in);
+
+    float tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    tmp = warp_reduce_sum(tmp);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    const float4 m = ((const float4 *) w)[lane];
+    float4 o = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+    o.x *= m.x;
+    o.y *= m.y;
+    o.z *= m.z;
+    o.w *= m.w;
+    ((float4 *) (dst + (int64_t) r*ncols))[lane] = o;
+}
+
+bool ggml_cuda_op_indexer_pool_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, int kpool,
+                                    const ggml_tensor * scale_node, const ggml_tensor * rms_norm, const ggml_tensor * w,
+                                    ggml_tensor * dst) {
+    const ggml_tensor * cache = get_rows->src[0];
+    const ggml_tensor * idx   = get_rows->src[1];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    const float scale_in = ggml_get_op_params_f32(scale_node, 0);
+    const float bias_in  = ggml_get_op_params_f32(scale_node, 1);
+    const int64_t n_out = dst->ne[1];
+
+    if (cache->type != GGML_TYPE_F16 || cache->ne[0] != 128 || cache->nb[0] != sizeof(half) || cache->nb[1] % (4*sizeof(half)) ||
+            !ggml_cuda_is_aligned(cache, 8) || idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) ||
+            ggml_nelements(idx) != kpool*n_out || get_rows->ne[1] != kpool*n_out ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != 128 || ggml_nrows(dst) != n_out ||
+            w->type != GGML_TYPE_F32 || ggml_nelements(w) != 128 || !ggml_is_contiguous(w) || !ggml_cuda_is_aligned(w, 16) ||
+            !ggml_cuda_is_aligned(dst, 16) || n_out < 1 || kpool < 1) {
+        return false;
+    }
+    indexer_pool_norm_f32<<<n_out, 32, 0, ctx.stream()>>>((const half *) cache->data, cache->nb[1] / sizeof(half),
+        (const int32_t *) idx->data, kpool, scale_in, bias_in, (const float *) w->data, (float *) dst->data, eps);
+    return true;
+}

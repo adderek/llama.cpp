@@ -37,3 +37,9 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
 bool ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
                                             const ggml_tensor * w, const ggml_tensor * z, ggml_tensor * dst,
                                             const ggml_tensor * reader);
+
+// fork: Qwen4 indexer key pooling GET_ROWS(f16) CONT ADD.. SCALE RMS_NORM MUL(w), rows of 128, in one kernel.
+// Returns false (nothing launched) for other shapes or types.
+bool ggml_cuda_op_indexer_pool_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, int kpool,
+                                    const ggml_tensor * scale_node, const ggml_tensor * rms_norm, const ggml_tensor * w,
+                                    ggml_tensor * dst);
