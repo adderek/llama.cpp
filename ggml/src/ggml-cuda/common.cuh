@@ -1342,6 +1342,7 @@ struct ggml_backend_cuda_context {
     // fork: grid barrier of the fused hyper-connection mix (hc-mix.cu) and its resident block count
     unsigned int * hc_mix_barrier = nullptr;
     int            hc_mix_max_blocks = 0;
+    int            hc_mix_pf_max_blocks = 0; // the prefetch variant's
     // fork: resident block count of the fused shared expert (shexp-fused.cu), which shares that barrier
     int            shexp_max_blocks = 0;
     // fork: per-block timestamps of those kernels, GGML_CUDA_FUSED_TIMING (hc-mix.cuh)

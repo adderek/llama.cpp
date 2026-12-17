@@ -147,7 +147,7 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
 
     // phase 2: every block quantizes h (n_ff values a token) for itself, then rows of W_down
     if (gw - warp >= a.n_embd) {
-        ft_mark(rec, 7);
+        ft_end(ft, rec, 1);
         return;
     }
     __shared__ block_q8_1 hq[ncols][SHX_MAX_FF / QK8_1];
@@ -205,7 +205,7 @@ static __global__ void __launch_bounds__(SHX_NT) shexp_fused_q8_0(const shexp_ar
         }
     }
     __syncthreads();
-    ft_mark(rec, 7);
+    ft_end(ft, rec, 1);
 }
 
 bool ggml_cuda_shexp_supported(int n_embd, int n_ff) {

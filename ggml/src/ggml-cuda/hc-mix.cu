@@ -40,6 +40,36 @@ struct hc_mix_post_args {
     float         eps;
 };
 
+// quantize_q8_1_warp_store for n values a lane (n blocks of 32 of y), with the same arithmetic: the warp reductions
+// of all n are issued together, so their latencies overlap instead of adding up
+template <int n>
+static __device__ __forceinline__ void quantize_q8_1_warp_store_n(block_q8_1 * y, const int (&i)[n], const float (&x)[n]) {
+    float  amax[n];
+    float  d[n];
+    int8_t q[n];
+    int    sum[n];
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        amax[k] = warp_reduce_max<QK8_1>(fabsf(x[k]));
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        d[k] = amax[k] / 127.0f;
+        q[k] = amax[k] == 0.0f ? 0 : roundf(x[k] / d[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        sum[k] = warp_reduce_sum<QK8_1, true>((int) q[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        y[i[k] / QK8_1].qs[i[k] % QK8_1] = q[k];
+        if (i[k] % QK8_1 == 0) {
+            y[i[k] / QK8_1].ds = make_half2(d[k], d[k] * sum[k]);
+        }
+    }
+}
+
 template <int ncols, bool with_post>
 static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         const hc_mix_post_args post,
@@ -49,7 +79,7 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         const char * __restrict__ w_up, const int64_t stride_up, const int n_lo,
         const float * __restrict__ xn, const int n_embd,
         float * __restrict__ mixed, block_q8_1 * __restrict__ mixed_q, const float scale_mix,
-        unsigned int * bar, unsigned int * ft, const int ft_skip) {
+        unsigned int * bar, unsigned int * ft, const int ft_skip, const bool serial_silu) {
     // timing slots: 0 start, 1-2 / 3-4 / 5-6 arrival and release of barriers 1/2/3, 8 silu(lo) quantized, 7 end
     unsigned int * rec = ft_record(ft, 0, ft_skip, ncols, with_post);
     const int tid  = threadIdx.x;
@@ -149,17 +179,34 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
     constexpr int ue = 8;
     const int nunits = n_embd / ue;
     if ((int) blockIdx.x >= nunits) {
-        ft_mark(rec, 7);
+        ft_end(ft, rec, 0);
         return;
     }
 
-    // silu(lo) as q8_1, the same arithmetic as the silu q8_1 producer
+    // silu(lo) as q8_1, the same arithmetic as the silu q8_1 producer; all columns loaded first, their quantize
+    // batched (one round trip and one reduction latency instead of ncols). serial_silu: the previous loop, for A/B
+    if (serial_silu) {
 #pragma unroll
-    for (int t = 0; t < ncols; ++t) {
-        for (int i = tid; i < n_lo; i += HC_MIX_NT) {
-            const float v = lo_inject[t*stride_lo + i];
-            quantize_q8_1_warp_store(loq[t], i, v / (1.0f + expf(-v)));
+        for (int t = 0; t < ncols; ++t) {
+            for (int i = tid; i < n_lo; i += HC_MIX_NT) {
+                const float v = lo_inject[t*stride_lo + i];
+                quantize_q8_1_warp_store(loq[t], i, v / (1.0f + expf(-v)));
+            }
         }
+    } else
+    for (int i = tid; i < n_lo; i += HC_MIX_NT) {
+        float lv[ncols];
+        int   il[ncols];
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            lv[t] = lo_inject[t*stride_lo + i];
+        }
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            lv[t] = lv[t] / (1.0f + expf(-lv[t]));
+            il[t] = t*(HC_MIX_MAX_NLO / QK8_1)*QK8_1 + i;
+        }
+        quantize_q8_1_warp_store_n(&loq[0][0], il, lv);
     }
     __syncthreads();
     ft_mark(rec, 8);
@@ -232,7 +279,331 @@ static __global__ void __launch_bounds__(HC_MIX_NT) hc_mix_q8_0(
         }
         __syncthreads();
     }
-    ft_mark(rec, 7);
+    ft_end(ft, rec, 0);
+}
+
+// Variant with the weight reads overlapped with the latency-bound work, for the measured shapes (n_embd 2048, k_di
+// 8192 = one Q8_0 block a thread, n_lo 256), one column. Loads complete in issue order (vmcnt): a wave that has
+// weight loads in flight cannot wait for an activation load or a barrier without waiting for them too. So:
+// - with post, 4 A blocks, one per stream: residual update, RMS norm from the block's own sum of squares (no grid
+//   barrier; the reductions and quantize of the 8 values a thread batched), xn and its q8_1 row, then a count
+// - n_w = nrows_di weight blocks of 8 compute waves and a control wave. The control wave alone waits and runs the
+//   grid barrier (it never has loads in flight); the compute waves pass LDS-only block barriers. They request
+//   their W_di row once the A blocks have their inputs (requested at the start it delayed the A blocks to 6.3 us),
+//   then the q8_1 activations, then their 32 W_up rows, which stay in flight through the barrier.
+// Measured, 1 column with post: 13.3 -> 11.9 us. At 4 columns it was slower (17.3 vs 15.6 us), so it is not used.
+// Same arithmetic, in the same order, as hc_mix_q8_0: identical outputs.
+static constexpr int HC_MIX_PF_EMBD = 2048;
+static constexpr int HC_MIX_PF_NLO  = 256;
+static constexpr int HC_MIX_PF_NT   = HC_MIX_NT + WARP_SIZE; // 8 compute waves and a control wave
+static constexpr int HC_MIX_BAR_A   = 2 + HC_MIX_MAX_GROUPS + HC_MIX_MAX_COLS*HC_MIX_HC*HC_MIX_MAX_GROUPS; // A blocks done
+
+template <int ncols, bool with_post>
+static __global__ void __launch_bounds__(HC_MIX_PF_NT) hc_mix_q8_0_pf(
+        const hc_mix_post_args post,
+        const char * __restrict__ w_di, const int64_t stride_di, const int nrows_di,
+        const block_q8_1 * __restrict__ xq, const int stride_q,
+        float * __restrict__ lo_inject, const int stride_lo, const float scale_lo,
+        const char * __restrict__ w_up, const int64_t stride_up,
+        const float * __restrict__ xn,
+        float * __restrict__ mixed, block_q8_1 * __restrict__ mixed_q, const float scale_mix,
+        unsigned int * bar, unsigned int * ft, const int ft_skip) {
+    // timing slots: 0 start, 1 A block done, 2 weights waited for the A blocks, 5-6 barrier arrival and release,
+    // 8 silu(lo) quantized, 7 end
+    unsigned int * rec = ft_record(ft, 0, ft_skip, ncols, with_post | 2);
+    constexpr int n_embd = HC_MIX_PF_EMBD;
+    constexpr int nwarps = HC_MIX_NT / WARP_SIZE;
+    constexpr int ue     = 8;
+    constexpr int nunits = n_embd / ue;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+    const int part = lane % 4;
+    const bool cw  = tid < HC_MIX_NT;    // compute waves
+    const bool ctl = tid == HC_MIX_NT;   // the control thread: waits and barriers, no weight loads
+    constexpr int n_a = with_post ? ncols*HC_MIX_HC : 0;
+    unsigned int * done_a   = bar + HC_MIX_BAR_A;     // A blocks done (release/acquire)
+    unsigned int * loaded_a = bar + HC_MIX_BAR_A + 1; // A blocks have their inputs: a hint, no ordering
+
+    if constexpr (with_post) {
+        if ((int) blockIdx.x < n_a) {
+            // one stream of one token, 8 values a thread; the sums of squares per 32 values and their total
+            // in the order of hc_mix_q8_0's phase A
+            __shared__ float psum[n_embd / QK8_1];
+            const int t = blockIdx.x / HC_MIX_HC;
+            const int c = blockIdx.x % HC_MIX_HC;
+            const float p = post.gate_out * (1.0f / (1.0f + expf(-post.inject[t*post.stride_inject + c])));
+            float r[n_embd / HC_MIX_NT];
+            float wn[n_embd / HC_MIX_NT];
+            if (cw) {
+#pragma unroll
+                for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
+                    const int e  = k*HC_MIX_NT + tid;
+                    const int ir = (t*HC_MIX_HC + c)*n_embd + e;
+                    r[k]  = post.x[t*n_embd + e] * p + post.residual[ir];
+                    wn[k] = post.w_norm[c*n_embd + e];
+                }
+                float sq[n_embd / HC_MIX_NT];
+#pragma unroll
+                for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
+                    post.res_out[(t*HC_MIX_HC + c)*n_embd + k*HC_MIX_NT + tid] = r[k];
+                    sq[k] = warp_reduce_sum(r[k] * r[k]);
+                }
+#pragma unroll
+                for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
+                    if (lane == 0) {
+                        psum[k*nwarps + warp] = sq[k];
+                    }
+                }
+            }
+            __syncthreads();
+            if (ctl) {
+                __hip_atomic_fetch_add(loaded_a, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            if (cw) {
+                float sq = 0.0f;
+                for (int k = lane; k < n_embd / QK8_1; k += WARP_SIZE) {
+                    sq += psum[k];
+                }
+                sq = warp_reduce_sum(sq);
+                const float scale = rsqrtf(sq / n_embd + post.eps);
+                float v[n_embd / HC_MIX_NT];
+                int   iq[n_embd / HC_MIX_NT];
+#pragma unroll
+                for (int k = 0; k < n_embd / HC_MIX_NT; ++k) {
+                    const int e  = k*HC_MIX_NT + tid;
+                    v[k]  = scale * r[k] * wn[k];
+                    iq[k] = c*n_embd + e;
+                    post.xn_out[(t*HC_MIX_HC + c)*n_embd + e] = v[k];
+                }
+                quantize_q8_1_warp_store_n(post.xq_out + t*stride_q, iq, v);
+            }
+            __syncthreads();
+            if (ctl) {
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                __hip_atomic_fetch_add(done_a, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            ft_mark(rec, 1);
+            ft_end(ft, rec, 0);
+            return;
+        }
+    }
+
+    // weight blocks. The control wave (warp 8) and the compute waves run separate code with the same sequence of
+    // block barriers: the waitcnt insertion merges paths conservatively, so a load issued on one path only would
+    // make the other wait for everything (vmcnt(0)). Hence also the same loads in every compute wave (blocks
+    // without a W_up unit load the last unit's rows and do not use them).
+    const int  wb    = blockIdx.x - n_a;
+    const int  n_w   = gridDim.x - n_a; // == nrows_di
+    const bool has_c = wb < nunits;
+    const int  wbc   = has_c ? wb : nunits - 1;
+    constexpr int crows = HC_MIX_HC*ue / nwarps;
+    __shared__ float      red[ncols][nwarps];
+    __shared__ block_q8_1 loq[ncols][HC_MIX_PF_NLO / QK8_1];
+    __shared__ float      gate_s[ncols][HC_MIX_HC * ue];
+    __shared__ bool       last_s;
+    unsigned int * group_count = bar + 2;
+
+    if (__builtin_amdgcn_readfirstlane(warp) == nwarps) {
+        if constexpr (with_post) {
+            if (lane == 0) {
+                // relaxed in the loops: an acquire load invalidates L0 and GL1 on every iteration
+                while (__hip_atomic_load(loaded_a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) n_a) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            hc_sync_lds(); // the compute waves request W_di
+            if (lane == 0) {
+                while (__hip_atomic_load(done_a, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) n_a) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            }
+            hc_sync_lds();
+            hc_l0_inv();
+        }
+        hc_sync_lds(); // phase B sums
+        hc_mix_grid_barrier_ctl(bar, n_w, lane == 0, rec ? rec + 5 : nullptr);
+        if constexpr (with_post) {
+            if (wb == 0 && lane == 0) {
+                // every weight block has passed its wait; the next launch starts after this one ends
+                __hip_atomic_store(done_a, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(loaded_a, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        if (!has_c) {
+            return;
+        }
+        hc_sync_lds(); // loq
+        hc_sync_lds(); // gate_s
+        if (mixed_q != nullptr) {
+            // the last of the 4 units of a group quantizes its 32 columns
+            hc_sync_lds();
+            if (lane == 0) {
+                const int g = wb*ue / QK8_1;
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+                const unsigned int n = __hip_atomic_fetch_add(group_count + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                last_s = n == QK8_1/ue - 1;
+                if (last_s) {
+                    __hip_atomic_store(group_count + g, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            hc_sync_lds();
+        }
+        return;
+    }
+
+    // compute waves: W_di (one Q8_0 block of the row a thread), requested once the A blocks have their inputs:
+    // requested at the start, it delayed the A blocks (their loads queue behind it) to 6.3 us
+    if constexpr (with_post) {
+        hc_sync_lds();
+    }
+    int bv[QK8_0/4];
+    int bd;
+    {
+        const block_q8_0 * bx = (const block_q8_0 *) (w_di + wb*stride_di) + tid;
+#pragma unroll
+        for (int j = 0; j < QK8_0/4; ++j) {
+            bv[j] = get_int_b2(bx->qs, j);
+        }
+        bd = *(const unsigned short *) &bx->d;
+    }
+
+    if constexpr (with_post) {
+        hc_sync_lds();
+        hc_l0_inv();
+        ft_mark(rec, 2);
+    }
+
+    // phase B: the q8_1 activations, then W_up (rows warp + 8*i of the unit) so that waiting for the former does
+    // not wait for the latter
+    int yq[ncols][QK8_0/4];
+    int yd[ncols];
+#pragma unroll
+    for (int t = 0; t < ncols; ++t) {
+        const block_q8_1 * by = xq + t*stride_q + tid;
+#pragma unroll
+        for (int j = 0; j < QK8_0/4; ++j) {
+            yq[t][j] = get_int_b4(by->qs, j);
+        }
+        yd[t] = *(const int *) &by->ds;
+    }
+    int cv0[crows];
+    int cv1[crows];
+    int cd[crows];
+#pragma unroll
+    for (int i = 0; i < crows; ++i) {
+        const int j = warp + i*nwarps;
+        const int c = j / ue;
+        const int e = wbc*ue + j % ue;
+        const block_q8_0 * bx = (const block_q8_0 *) (w_up + (int64_t) (c*n_embd + e)*stride_up) + lane / 4;
+        cv0[i] = get_int_b2(bx->qs, 2*part + 0);
+        cv1[i] = get_int_b2(bx->qs, 2*part + 1);
+        cd[i]  = *(const unsigned short *) &bx->d;
+    }
+    {
+        float tmp[ncols] = {0.0f};
+        const float bdx = __half2float(__ushort_as_half((unsigned short) bd));
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            int sumi = 0;
+#pragma unroll
+            for (int j = 0; j < QK8_0/4; ++j) {
+                sumi = ggml_cuda_dp4a(bv[j], yq[t][j], sumi);
+            }
+            tmp[t] += bdx * __low2float(*(const half2 *) &yd[t]) * sumi;
+        }
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            tmp[t] = warp_reduce_sum(tmp[t]);
+            if (lane == 0) {
+                red[t][warp] = tmp[t];
+            }
+        }
+        hc_sync_lds();
+        if (tid < ncols) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < nwarps; ++w) {
+                sum += red[tid][w];
+            }
+            lo_inject[tid*stride_lo + wb] = scale_lo * sum;
+        }
+    }
+
+    hc_mix_grid_barrier_ctl(bar, n_w, false, nullptr);
+    if (!has_c) {
+        ft_end(ft, rec, 0);
+        return;
+    }
+
+    // phase C: silu(lo) as q8_1, all columns loaded first (this waits for W_up too: loads complete in order)
+    {
+        float lv[ncols];
+        int   il[ncols];
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            lv[t] = lo_inject[t*stride_lo + tid];
+        }
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            lv[t] = lv[t] / (1.0f + expf(-lv[t]));
+            il[t] = t*HC_MIX_PF_NLO + tid;
+        }
+        quantize_q8_1_warp_store_n(&loq[0][0], il, lv);
+    }
+    hc_sync_lds();
+    ft_mark(rec, 8);
+    const int kb = lane / 4;
+#pragma unroll
+    for (int i = 0; i < crows; ++i) {
+        const int j = warp + i*nwarps;
+        asm volatile("" : "+v"(cd[i])); // the conversion, and the wait for the load, here
+        const float cdx = __half2float(__ushort_as_half((unsigned short) cd[i]));
+        float tmp[ncols] = {0.0f};
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            int sumi = ggml_cuda_dp4a(cv0[i], get_int_b4(loq[t][kb].qs, 2*part + 0), 0);
+            sumi     = ggml_cuda_dp4a(cv1[i], get_int_b4(loq[t][kb].qs, 2*part + 1), sumi);
+            tmp[t] += cdx * __low2float(loq[t][kb].ds) * sumi;
+        }
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            tmp[t] = warp_reduce_sum(tmp[t]);
+            if (lane == 0) {
+                gate_s[t][j] = tmp[t];
+            }
+        }
+    }
+    hc_sync_lds();
+    const int e0 = wb*ue;
+    if (tid < ncols * ue) {
+        const int t = tid / ue;
+        const int k = tid % ue;
+        const int e = e0 + k;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC_MIX_HC; ++c) {
+            const float xv = xn[(t*HC_MIX_HC + c)*n_embd + e];
+            const float wv = 1.0f / (1.0f + expf(-gate_s[t][c*ue + k]));
+            sum += xv * wv;
+        }
+        mixed[t*n_embd + e] = scale_mix * sum;
+    }
+    if (mixed_q != nullptr) {
+        hc_stores_done();
+        hc_sync_lds();
+        hc_sync_lds(); // the control wave counted this unit
+        if (last_s) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            if (warp < ncols) {
+                const int g = e0 / QK8_1;
+                const int i = warp*n_embd + g*QK8_1 + lane;
+                quantize_q8_1_warp_store(mixed_q, i, __hip_atomic_load(mixed + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+            }
+        }
+    }
+    ft_end(ft, rec, 0);
 }
 
 unsigned int * ggml_cuda_fused_timing(ggml_backend_cuda_context & ctx, int & skip) {
@@ -269,8 +640,9 @@ bool ggml_cuda_hc_mix_barrier_ready(ggml_backend_cuda_context & ctx, cudaStream_
         if (capture_status != cudaStreamCaptureStatusNone) {
             return false;
         }
-        // barrier count and generation, one counter per group of 32 columns of mixed, then the partial sums of squares
-        const size_t n = 2 + HC_MIX_MAX_GROUPS + HC_MIX_MAX_COLS*HC_MIX_HC*HC_MIX_MAX_GROUPS;
+        // barrier count and generation, one counter per group of 32 columns of mixed, the partial sums of squares,
+        // the count of finished A blocks of hc_mix_q8_0_pf
+        const size_t n = HC_MIX_BAR_A + 2;
         CUDA_CHECK(cudaMalloc(&ctx.hc_mix_barrier, n*sizeof(unsigned int)));
         CUDA_CHECK(cudaMemsetAsync(ctx.hc_mix_barrier, 0, n*sizeof(unsigned int), stream));
         if (getenv("GGML_CUDA_FUSED_TIMING") != nullptr) {
@@ -336,14 +708,55 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
         }
     }
 
+    int ft_skip = 0;
+    unsigned int * ft = ggml_cuda_fused_timing(ctx, ft_skip);
+    const int stride_lo_pf = (int) (lo_inject->nb[1] / sizeof(float));
+    const int stride_q_pf  = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
+
+    static const bool no_prefetch = getenv("GGML_CUDA_NO_HC_MIX_PREFETCH") != nullptr;
+    static const bool serial_silu = getenv("GGML_CUDA_HC_MIX_SERIAL_SILU") != nullptr;
+    // one column only: at 4 columns the 16 A blocks and the later W_up made it slower than the plain kernel
+    // (17.3 vs 15.6 us measured)
+    if (!no_prefetch && ncols == 1 && n_embd == HC_MIX_PF_EMBD && k_di == HC_MIX_HC*HC_MIX_PF_EMBD && n_lo == HC_MIX_PF_NLO &&
+            k_di / QK8_0 == HC_MIX_NT && nrows_di >= HC_MIX_PF_EMBD / 8 && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc)) {
+        if (ctx.hc_mix_pf_max_blocks == 0) {
+            int per_sm = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc_mix_q8_0_pf<HC_MIX_MAX_COLS, true>, HC_MIX_PF_NT, 0));
+            const int n = per_sm * ggml_cuda_info().devices[ctx.device].nsm;
+            ctx.hc_mix_pf_max_blocks = n > 0 ? n : -1;
+        }
+        const int n_w = (int) nrows_di; // a weight block per W_di row, and at most one W_up unit each
+        const int n_a = post_h != nullptr ? ncols*HC_MIX_HC : 0;
+        if (n_w + n_a <= ctx.hc_mix_pf_max_blocks) {
+            auto launch_pf = [&](auto kernel) {
+                kernel<<<n_w + n_a, HC_MIX_PF_NT, 0, stream>>>(
+                    post,
+                    (const char *) w_di->data, w_di->nb[1], (int) nrows_di,
+                    (const block_q8_1 *) xq, stride_q_pf,
+                    (float *) lo_inject->data, stride_lo_pf, scale_lo,
+                    (const char *) w_up->data, w_up->nb[1],
+                    xn,
+                    (float *) mixed->data, mixed_q, scale_mix,
+                    ctx.hc_mix_barrier, ft, ft_skip);
+            };
+            const bool wp = post_h != nullptr;
+            switch (ncols) {
+                case 1: wp ? launch_pf(hc_mix_q8_0_pf<1, true>) : launch_pf(hc_mix_q8_0_pf<1, false>); break;
+                case 2: wp ? launch_pf(hc_mix_q8_0_pf<2, true>) : launch_pf(hc_mix_q8_0_pf<2, false>); break;
+                case 3: wp ? launch_pf(hc_mix_q8_0_pf<3, true>) : launch_pf(hc_mix_q8_0_pf<3, false>); break;
+                case 4: wp ? launch_pf(hc_mix_q8_0_pf<4, true>) : launch_pf(hc_mix_q8_0_pf<4, false>); break;
+                default: return false;
+            }
+            return true;
+        }
+    }
+
     const int nblocks  = (int) std::min<int64_t>(ctx.hc_mix_max_blocks, std::max<int64_t>(nrows_di, n_embd / 8));
     if (post_h != nullptr && (int64_t) nblocks*(HC_MIX_NT/WARP_SIZE) < (int64_t) ncols*k_di/QK8_1) {
         return false; // phase A needs one warp per 32 values
     }
     const int stride_q = (int) (GGML_PAD(k_di, MATRIX_ROW_PADDING) / QK8_1);
     const int stride_lo = (int) (lo_inject->nb[1] / sizeof(float));
-    int ft_skip = 0;
-    unsigned int * ft = ggml_cuda_fused_timing(ctx, ft_skip);
     auto launch = [&](auto kernel) {
         kernel<<<nblocks, HC_MIX_NT, 0, stream>>>(
             post,
@@ -353,7 +766,7 @@ bool ggml_cuda_hc_mix_q8_0(ggml_backend_cuda_context & ctx,
             (const char *) w_up->data, w_up->nb[1], (int) n_lo,
             xn, n_embd,
             (float *) mixed->data, mixed_q, scale_mix,
-            ctx.hc_mix_barrier, ft, ft_skip);
+            ctx.hc_mix_barrier, ft, ft_skip, serial_silu);
     };
     const bool wp = post_h != nullptr;
     switch (ncols) {
